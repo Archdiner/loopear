@@ -577,7 +577,12 @@ def _starss_time(encoder, mean, std, mel_bank, proto) -> dict[str, Any]:
     }
 
 
-def score_causal_control(encoder_path: Path, report_path: Path) -> dict[str, Any]:
+def score_causal_control(
+    encoder_path: Path,
+    report_path: Path,
+    encoder: torch.nn.Module | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if torch.cuda.is_available():
         raise SystemExit("cuda is visible; refusing to start rather than risk GPU spend")
     if report_path.exists():
@@ -598,7 +603,10 @@ def score_causal_control(encoder_path: Path, report_path: Path) -> dict[str, Any
     mean = torch.tensor(config["mean"], dtype=torch.float32)
     std = torch.tensor(config["std"], dtype=torch.float32)
     mel_bank = build_mel()
-    encoder = _load_causal(encoder_path)
+    if encoder is None:
+        encoder = _load_causal(encoder_path)
+    else:
+        encoder.eval()
     rows = train_rows + val_rows
     print(f"encoding {len(train_rows)} development clips and {len(val_rows)} val clips", flush=True)
     encoded = _encode_summary(rows, encoder, mean, std, mel_bank, proto)
@@ -637,13 +645,35 @@ def score_causal_control(encoder_path: Path, report_path: Path) -> dict[str, Any
         "dipco_scored": False,
         "gpu_usd": 0.0,
     }
+    if extra:
+        payload.update(extra)
     write_result_json(report_path, payload)
     return payload
+
+
+def score_slot_control(encoder_path: Path, report_path: Path) -> dict[str, Any]:
+    from loopear.d.slot import SlotEncoder
+
+    model = SlotEncoder()
+    model.load_state_dict(load_file(str(encoder_path)))
+    model.eval()
+    for param in model.parameters():
+        param.requires_grad_(False)
+    return score_causal_control(
+        encoder_path,
+        report_path,
+        encoder=model,
+        extra={
+            "representation": "mean of 4 causal slots for the clip summary and for each 40 ms step",
+            "num_slots": 4,
+        },
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--control-encoder", default="")
+    parser.add_argument("--slot-encoder", default="")
     parser.add_argument("--control-report", default="")
     parser.add_argument("--dc", default="results/loopear_dc_h20_5000_encoder.safetensors")
     parser.add_argument("--dcp", default="results/loopear_dcp_h20_5000_encoder.safetensors")
@@ -653,6 +683,17 @@ def main() -> None:
     parser.add_argument("--plt", default="results/loopear_plt_h20_global_5000_encoder.safetensors")
     parser.add_argument("--report", default="results/loopear_causal_h20_protocol.json")
     args = parser.parse_args()
+    if args.slot_encoder:
+        if not args.control_report:
+            raise SystemExit("slot scoring needs --control-report")
+        payload = score_slot_control(Path(args.slot_encoder), Path(args.control_report))
+        print(json.dumps({
+            "tag_ap": payload["tag_ap"],
+            "four_example_ap": payload["four_example_ap"],
+            "starss_frame_ap": payload["starss_frame_ap"],
+            "onset_lift": payload["onset_lift"],
+        }), flush=True)
+        return
     if args.control_encoder:
         if not args.control_report:
             raise SystemExit("control scoring needs --control-report")
