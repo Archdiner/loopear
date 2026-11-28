@@ -47,7 +47,7 @@ def _visible(valid: torch.Tensor) -> torch.Tensor:
     return broadcast_time_valid(patch_valid_from_frames(valid))
 
 
-def _load(path: Path) -> CausalLoopEarD:
+def _load(path: Path) -> tuple[CausalLoopEarD, int]:
     blob = torch.load(path, map_location="cpu", weights_only=False)
     model = CausalLoopEarD(separation=False)
     model.encoder.load_state_dict(blob["student_encoder"])
@@ -58,7 +58,7 @@ def _load(path: Path) -> CausalLoopEarD:
     model.eval()
     for param in model.parameters():
         param.requires_grad_(False)
-    return model
+    return model, int(blob["step"])
 
 
 def _ensure_audio(rows: list[dict[str, Any]]) -> None:
@@ -261,7 +261,8 @@ def _starss(encoder, mean, std, mel_bank, proto) -> dict[str, Any]:
     }
 
 
-def _probe(model: CausalLoopEarD, cache: MelCache) -> dict[str, float]:
+def _probe(model: CausalLoopEarD, cache: MelCache, step: int) -> dict[str, float]:
+    torch.manual_seed(int(step))
     order_gen = torch.Generator().manual_seed(SEED)
     crop_gen = torch.Generator().manual_seed(SEED + 17)
     order: list[int] = []
@@ -316,7 +317,7 @@ def main() -> None:
     ledger = SpendLedger(Path("ledger/loopear_causal_spend.jsonl"), cap_usd=0.0)
     ledger.record("loopear_dgated_eval", "cpu", 0.0, "no paid GPU")
     cpu0 = cpu_seconds()
-    model = _load(checkpoint)
+    model, step = _load(checkpoint)
     proto = _protocol()
     manifest = load_manifest(Path("data/manifests/fsd50k_loopear_d.json"))
     train_rows = items_for(manifest, "h20")
@@ -327,7 +328,7 @@ def main() -> None:
     mean = torch.tensor(config["mean"], dtype=torch.float32)
     std = torch.tensor(config["std"], dtype=torch.float32)
     cache = MelCache(train_rows, Path("cache/loopear_d_mel"), mean, std)
-    probe = _probe(model, cache)
+    probe = _probe(model, cache, step)
     temporal = teacher_temporal_stats(model.teacher_encoder, cache, 8, 64, SEED)
     tag_rows = items_for(manifest, "h5")
     val_rows = proto._official_val(manifest, VAL_CLIPS)
@@ -363,6 +364,7 @@ def main() -> None:
         "task": "loopear_dgated_protocol",
         "gpu_usd": 0.0,
         "checkpoint": str(checkpoint),
+        "step": int(step),
         "fsd50k_test_audio_read": False,
         "sealed_realdesed_test_read": False,
         "crema_d_read": False,

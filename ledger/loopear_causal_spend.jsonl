@@ -2,3 +2,6 @@
 {"backend": "cpu", "detail": "no paid GPU", "run_id": "loopear_causal", "ts_utc": "2026-11-28T00:31:47.152169+00:00", "usd": 0.0}
 {"backend": "cpu", "detail": "no paid GPU", "run_id": "loopear_causal", "ts_utc": "2026-11-28T02:16:38.125789+00:00", "usd": 0.0}
 {"backend": "cpu", "detail": "no paid GPU", "run_id": "loopear_causal", "ts_utc": "2026-11-28T03:43:18.757758+00:00", "usd": 0.0}
+{"backend": "cpu", "detail": "no paid GPU", "run_id": "loopear_causal", "ts_utc": "2026-11-28T07:21:15.099897+00:00", "usd": 0.0}
+{"backend": "cpu", "detail": "no paid GPU", "run_id": "loopear_dgated_eval", "ts_utc": "2026-11-28T19:01:09.702302+00:00", "usd": 0.0}
+{"backend": "cpu", "detail": "no paid GPU", "run_id": "loopear_dgated_eval", "ts_utc": "2026-11-28T19:02:13.055647+00:00", "usd": 0.0}

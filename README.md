@@ -176,3 +176,5 @@ Experiment 3 replaces the six self-attention blocks with a strictly causal depth
 .venv/bin/python scripts/bench_causal_stream.py
 .venv/bin/python scripts/train_loopear_causal.py --steps 20000 --batch 64 --seed 42 --only dc --stem loopear_dgated_orderhead_h20_20000
 ```
+
+The 20,000-step run stayed finite. At step 20,000 the protocol scores are tag AP 0.1585, four-example AP 0.1034, STARSS frame AP 0.3311, and onset lift 0.2895. Silent-clip loss is 4.0426, the scramble gap is 0.3995, the teacher cosine is 0.4383, and the mean rank is 47.29. The step loop took 5 h 49 min 32 s, 1.049 s/step, and peaked at 2.93 GB. `results/loopear_dgated_orderhead_h20_20000_step20000_protocol.json` holds that scorecard.
