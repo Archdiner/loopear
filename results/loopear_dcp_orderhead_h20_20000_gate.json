@@ -1,0 +1,36 @@
+{
+  "cpu_s": 7.216984999991837,
+  "encoder_weights": "results/loopear_dcp_orderhead_h20_20000_step20000_encoder.safetensors",
+  "event_order": {
+    "accuracy": 0.41025641025641024,
+    "n_correct": 16,
+    "n_pairs": 39,
+    "reversed_audio": {
+      "accuracy": 0.46153846153846156,
+      "n_correct": 18,
+      "n_pairs": 39
+    }
+  },
+  "experiment_2_allowed": false,
+  "experiment_2_started": false,
+  "kept_training": false,
+  "payload_sha256": "741795c7757b728ffdd6a45bd8533b840058b664dc1f8f46e31fab0168ff08f5",
+  "step": 20000,
+  "teacher_weights": "results/loopear_dcp_orderhead_h20_20000_step20000_teacher.safetensors",
+  "temporal": {
+    "batch": 64,
+    "mean_within_crop_effective_rank": 34.695226828567684,
+    "min_within_crop_effective_rank": 2.857081890106201,
+    "n_batches": 8,
+    "n_crops": 512,
+    "n_per_frequency_pairs": 2191052,
+    "n_pooled_pairs": 547763,
+    "n_ranked_crops": 512,
+    "representation": "EMA teacher grid after the encoder LayerNorm; pooled cosine is the L2 frequency mean",
+    "seed": 10049,
+    "teacher_offdiag_temporal_cosine": 0.5012935424398873,
+    "teacher_per_frequency_offdiag_cosine": 0.5124766051307773
+  },
+  "wall_s": 1.808031591004692,
+  "written_utc": "2026-11-28T14:06:41.578985+00:00"
+}

@@ -1,0 +1,12 @@
+{
+  "accuracy": 0.41025641025641024,
+  "n_correct": 16,
+  "n_pairs": 39,
+  "payload_sha256": "6b9e36df6e1ef7fb417fa8d98d6ef1ef6e383ab405a65326d1ece0aad4332d84",
+  "reversed_audio": {
+    "accuracy": 0.46153846153846156,
+    "n_correct": 18,
+    "n_pairs": 39
+  },
+  "written_utc": "2026-11-28T14:06:41.579386+00:00"
+}
