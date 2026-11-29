@@ -1,0 +1,2 @@
+{"chance": 4.290365606110113, "gap_nats": 0.1935666799545288, "perm_loss": 3.5165057480335236, "real_loss": 3.3229390680789948, "silent_loss": 4.4350637793540955, "silent_minus_chance": 0.1446981732439827, "silent_near_chance_4_290": false, "step": 10000}
+{"chance": 4.290365606110113, "gap_nats": 0.22746217250823975, "perm_loss": 3.4953219890594482, "real_loss": 3.2678598165512085, "silent_loss": 4.393506109714508, "silent_minus_chance": 0.1031405036043953, "silent_near_chance_4_290": false, "step": 20000}
