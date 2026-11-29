@@ -105,6 +105,27 @@ def note_progress(name: str, finished: int, loss: Any, finite: bool) -> None:
             handle.write(json.dumps(payload, sort_keys=True) + "\n")
 
 
+def mixture_batch(
+    waves: torch.Tensor,
+    frame_valid: torch.Tensor,
+    generator: torch.Generator,
+    mel_bank: nn.Module,
+    mean: torch.Tensor,
+    std: torch.Tensor,
+    force: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    rows, partners = mix_selection(int(waves.shape[0]), generator)
+    if force and int(rows.numel()) == 0 and int(waves.shape[0]) >= 2:
+        rows = torch.zeros(1, dtype=torch.long)
+        partners = torch.ones(1, dtype=torch.long)
+    if int(rows.numel()) == 0:
+        return None, None, None, None
+    mixed, _scale, _snr = mix_selected_waveforms(waves, rows, partners, generator)
+    mix_valid = frame_valid[rows] | frame_valid[partners]
+    mix_mel = mels_from_waves(mixed, mix_valid, mel_bank, mean, std)
+    return mix_mel, mix_valid, rows, partners
+
+
 def mels_from_waves(
     waves: torch.Tensor,
     frame_valid: torch.Tensor,
@@ -113,7 +134,9 @@ def mels_from_waves(
     std: torch.Tensor,
 ) -> torch.Tensor:
     with torch.no_grad():
-        spec = waveform_logmel(waves, mel_bank)
+        if int(waves.shape[0]) == 0:
+            return waves.new_zeros((0, int(frame_valid.shape[1]), int(mean.shape[0])))
+        spec = waveform_logmel(waves.contiguous(), mel_bank)
         if spec.ndim == 2:
             spec = spec.unsqueeze(0)
         width = int(frame_valid.shape[1])
@@ -254,10 +277,7 @@ def slot_step_fits(batch: int, mel_bank: nn.Module, mean: torch.Tensor, std: tor
     mix_gen = torch.Generator().manual_seed(SEED + 7)
     try:
         mel = mels_from_waves(waves, frame_valid, mel_bank, mean, std)
-        mix_rows, mix_partners = mix_selection(batch, mix_gen)
-        mixed, _scale, _snr = mix_selected_waveforms(waves, mix_rows, mix_partners, mix_gen)
-        mix_valid = frame_valid[mix_rows] | frame_valid[mix_partners]
-        mix_mel = mels_from_waves(mixed, mix_valid, mel_bank, mean, std)
+        mix_mel, mix_valid, mix_rows, mix_partners = mixture_batch(waves, frame_valid, mix_gen, mel_bank, mean, std, True)
         model.train()
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             out = slot_step_loss(
@@ -673,10 +693,8 @@ def smoke_one(
     mix_partners = None
     if use_mix:
         mix_gen = torch.Generator().manual_seed(SEED + 11)
-        mix_rows, mix_partners = mix_selection(batch, mix_gen)
-        mixed, _scale, _snr = mix_selected_waveforms(waves, mix_rows, mix_partners, mix_gen)
-        mix_valid = frame_valid[mix_rows] | frame_valid[mix_partners]
-        mix_mel = mels_from_waves(mixed, mix_valid, mel_bank, mean, std)
+        mix_mel, mix_valid, mix_rows, mix_partners = mixture_batch(waves, frame_valid, mix_gen, mel_bank, mean, std, True)
+        print(json.dumps({"smoke_mix_rows": 0 if mix_rows is None else int(mix_rows.numel())}), flush=True)
     model.train()
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
         if use_mix:
