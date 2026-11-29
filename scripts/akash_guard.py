@@ -502,7 +502,7 @@ def ensure_key() -> str:
 def acquire(pubkey: str, hours: int) -> dict:
     for cpu in (4, 1):
         dseq = create_deployment(pubkey, cpu, hours)
-        row = wait_bid(dseq, 40)
+        row = wait_bid(dseq, 120)
         if row is None:
             if not close_deployment(dseq):
                 raise RuntimeError(f"could not close the empty order {dseq}")
