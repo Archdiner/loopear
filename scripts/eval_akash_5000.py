@@ -79,7 +79,10 @@ def load_encoder(path: Path, kind: str) -> torch.nn.Module:
     except Exception:
         blob = torch.load(path, map_location="cpu", weights_only=False)
     model = _builders()[kind]()
-    model.encoder.load_state_dict(blob["encoder"])
+    state = blob["encoder"]
+    if any(key.startswith("_orig_mod.") for key in state):
+        state = {key.removeprefix("_orig_mod."): value for key, value in state.items()}
+    model.encoder.load_state_dict(state)
     model.encoder.eval()
     for param in model.encoder.parameters():
         param.requires_grad_(False)

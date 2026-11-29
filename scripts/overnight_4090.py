@@ -272,7 +272,7 @@ def make_loader(rows: list[dict[str, Any]], batch: int, steps: int, seed: int, w
     kwargs: dict[str, Any] = {}
     if worker_count > 0:
         torch.multiprocessing.set_sharing_strategy("file_system")
-        kwargs["prefetch_factor"] = 4
+        kwargs["prefetch_factor"] = 2
         kwargs["persistent_workers"] = True
     return DataLoader(
         CropDataset(rows, AUDIO_ROOT, seed),
@@ -462,6 +462,17 @@ def resume_step_for(name: str) -> int:
     return int(os.environ.get("LOOPEAR_RESUME_STEP", "0") or "0")
 
 
+def plain_encoder_state(module: nn.Module) -> dict[str, torch.Tensor]:
+    raw = module._orig_mod if hasattr(module, "_orig_mod") else module
+    return {key: value.detach().cpu() for key, value in raw.state_dict().items()}
+
+
+def loadable_encoder_state(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    if any(key.startswith("_orig_mod.") for key in state):
+        return {key.removeprefix("_orig_mod."): value for key, value in state.items()}
+    return state
+
+
 def load_resume_encoder(model: nn.Module, name: str, step: int) -> None:
     path = ROOT / "checkpoints" / f"{name}_step{step}.pt"
     if not path.exists():
@@ -469,7 +480,7 @@ def load_resume_encoder(model: nn.Module, name: str, step: int) -> None:
     blob = torch.load(path, map_location="cpu", weights_only=False)
     if int(blob.get("step", -1)) != int(step) or blob.get("name") != name:
         raise SystemExit(f"resume checkpoint is {blob.get('name')} step {blob.get('step')}")
-    model.encoder.load_state_dict(blob["encoder"])
+    model.encoder.load_state_dict(loadable_encoder_state(blob["encoder"]))
     model.reset_teacher()
     print(
         json.dumps(
@@ -619,7 +630,7 @@ def train_run(
                     "step": finished,
                     "name": name,
                     "batch": int(batch),
-                    "encoder": {key: value.detach().cpu() for key, value in model.encoder.state_dict().items()},
+                    "encoder": plain_encoder_state(model.encoder),
                 }
                 save_torch(ROOT / "checkpoints" / f"{name}_step{finished}.pt", ckpt)
                 print(json.dumps({"checkpoint": finished, "name": name}), flush=True)
@@ -692,7 +703,7 @@ def eval_one(
         path = found[-1] if found else exact
     if not path.exists():
         return {"name": name, "missing": True}
-    state = torch.load(path, map_location="cpu", weights_only=True)["encoder"]
+    state = loadable_encoder_state(torch.load(path, map_location="cpu", weights_only=True)["encoder"])
     built = {
         "attention": attention_builder,
         "slot": slot_builder,
@@ -884,6 +895,8 @@ def main() -> None:
         raise SystemExit(f"4.0 s grid did not apply: {grid} spec {spec_mod.N_FRAMES}")
     spec_mod.LR = float(os.environ.get("LOOPEAR_LR", str(LR)))
     workers = resolve_workers()
+    if workers > 0:
+        torch.multiprocessing.set_sharing_strategy("file_system")
     print(
         json.dumps(
             {
