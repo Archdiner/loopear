@@ -3,6 +3,7 @@ import json
 import math
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -178,14 +179,41 @@ class CropDataset(Dataset):
     def __init__(self, rows: list[dict[str, Any]], root: Path, seed: int) -> None:
         self.rows = rows
         self.root = root
-        self.generator = torch.Generator().manual_seed(int(seed) + 17)
+        self.seed = int(seed)
+        self.generator = torch.Generator().manual_seed(self.seed + 17)
+        self._draw = 0
+        self._pool: ThreadPoolExecutor | None = None
 
     def __len__(self) -> int:
         return len(self.rows)
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_pool"] = None
+        return state
+
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
         path = audio_path(self.root, self.rows[int(index)])
         return load_crop(path, self.generator)
+
+    def _load_indexed(self, item: tuple[int, int]) -> tuple[torch.Tensor, torch.Tensor]:
+        index, nonce = item
+        path = audio_path(self.root, self.rows[int(index)])
+        generator = torch.Generator()
+        generator.manual_seed((self.seed + 17 + int(nonce) * 1_000_003 + int(index)) % (2**63 - 1))
+        return load_crop(path, generator)
+
+    def __getitems__(self, indices: list[int]) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        threads = int(os.environ.get("LOOPEAR_LOAD_THREADS", "0") or "0")
+        if threads <= 1:
+            return [self.__getitem__(int(index)) for index in indices]
+        pairs: list[tuple[int, int]] = []
+        for index in indices:
+            self._draw += 1
+            pairs.append((int(index), self._draw))
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=threads)
+        return list(self._pool.map(self._load_indexed, pairs))
 
 
 class IndexBatchSampler:
@@ -907,6 +935,7 @@ def main() -> None:
                 "lr": float(spec_mod.LR),
                 "mel": "cuda_once_per_batch",
                 "memory_allowance": memory_allowance(),
+                "load_threads": int(os.environ.get("LOOPEAR_LOAD_THREADS", "0") or "0"),
                 "save_every": SAVE_EVERY_STEPS,
                 "steps": STEPS,
                 "workers": workers,
@@ -940,6 +969,7 @@ def main() -> None:
             "batch": batch,
             "compile_slots": os.environ.get("LOOPEAR_COMPILE") == "1",
             "dataloader": "waveform",
+            "load_threads": int(os.environ.get("LOOPEAR_LOAD_THREADS", "0") or "0"),
             "lr": float(spec_mod.LR),
             "mel": "cuda_once_per_batch",
             "resume_name": os.environ.get("LOOPEAR_RESUME_NAME", ""),
