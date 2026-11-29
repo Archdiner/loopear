@@ -1,0 +1,676 @@
+import gc
+import json
+import math
+import os
+import time
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+import pyarrow.parquet as pq
+import soundfile as sf
+import torch
+import torch.nn.functional as F
+from huggingface_hub import hf_hub_download
+from torch import nn
+from torch.utils.data import DataLoader, Dataset
+
+from loopear.d.causal import (
+    CausalLoopEarD,
+    CausalLoopEarDEncoder,
+    causal_step_loss,
+    frequency_pool,
+    l2_normalize,
+    make_order_negative,
+    mix_at_snr,
+    time_valid_from_frames,
+    visible_from_frames,
+)
+from loopear.d.convglu import ConvGLUStem
+from loopear.d.four_second import CROP_SAMPLES, N_FRAMES, PAD_FRAMES, RAW_FRAMES, apply_four_second_grid
+from loopear.d.frontend import (
+    build_mel,
+    frame_count,
+    load_frontend_config,
+    normalize_logmel,
+    waveform_logmel,
+)
+from loopear.d.fsd import assert_train_rows, audio_path, items_for, load_manifest, sha256_of_ids
+from loopear.d.loop import set_lr
+from loopear.d.slot import (
+    BackgroundSlotLayer,
+    CausalSlotLayer,
+    SlotEncoder,
+    SlotLoopEar,
+    mix_selected_waveforms,
+    mix_selection,
+    slot_diversity_stats,
+    slot_step_loss,
+)
+from loopear.d import spec as spec_mod
+from loopear.d.spec import (
+    GRAD_CLIP,
+    H20_SECONDS,
+    LR,
+    N_MELS,
+    REPACK_REPO,
+    REPACK_REVISION,
+    SEED,
+    SR,
+    WEIGHT_DECAY,
+    ema_at,
+    lr_at,
+)
+from loopear.losses import set_seed
+
+
+ROOT = Path(__file__).resolve().parent.parent
+MANIFEST = ROOT / "data" / "manifests" / "fsd50k_loopear_d.json"
+FRONTEND = ROOT / "data" / "manifests" / "loopear_d_frontend.json"
+AUDIO_ROOT = ROOT / "data" / "raw" / "fsd50k"
+H20_ID_SHA = "13c22b307322c88c09710b953c706b9432f800c21ff90bed834bd4eed82bf017"
+STEPS = 1000
+SAVE_STEPS = (1000,)
+BATCH = 256
+WORKERS = 0
+RESERVE_AT = datetime(2026, 11, 29, 10, 5, tzinfo=timezone.utc)
+HOST_MEM_CEILING = 7_000_000_000
+GPU_MEM_CEILING = 20 * 1024**3
+
+
+def host_bytes() -> int:
+    return int(Path("/sys/fs/cgroup/memory.current").read_text(encoding="utf-8").strip())
+
+
+def reserve_reached() -> bool:
+    return datetime.now(timezone.utc) >= RESERVE_AT
+
+
+def write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def mels_from_waves(
+    waves: torch.Tensor,
+    frame_valid: torch.Tensor,
+    mel_bank: nn.Module,
+    mean: torch.Tensor,
+    std: torch.Tensor,
+) -> torch.Tensor:
+    with torch.no_grad():
+        spec = waveform_logmel(waves, mel_bank)
+        if spec.ndim == 2:
+            spec = spec.unsqueeze(0)
+        width = int(frame_valid.shape[1])
+        if int(spec.shape[1]) < width:
+            spec = F.pad(spec, (0, 0, 0, width - int(spec.shape[1])))
+        elif int(spec.shape[1]) > width:
+            spec = spec[:, :width]
+        spec = normalize_logmel(spec, mean, std)
+        return spec * frame_valid.to(dtype=spec.dtype).unsqueeze(-1)
+
+
+def load_crop(path: Path, generator: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
+    info = sf.info(str(path))
+    if int(info.samplerate) != SR:
+        raise AssertionError(f"unexpected sample rate {info.samplerate} at {path}")
+    total = int(info.frames)
+    take = min(total, CROP_SAMPLES)
+    if total > CROP_SAMPLES:
+        start = int(torch.randint(0, total - CROP_SAMPLES + 1, (1,), generator=generator).item())
+    else:
+        start = 0
+    wav, sr = sf.read(str(path), start=start, frames=take, dtype="float32", always_2d=True)
+    if int(sr) != SR:
+        raise AssertionError(f"unexpected sample rate {sr} at {path}")
+    mono = wav.mean(axis=1) if wav.shape[1] != 1 else wav[:, 0]
+    wave = torch.zeros(CROP_SAMPLES, dtype=torch.float32)
+    copied = np.ascontiguousarray(mono, dtype=np.float32)
+    wave[: int(copied.shape[0])] = torch.from_numpy(copied)
+    heard = min(frame_count(int(copied.shape[0])), RAW_FRAMES)
+    valid = torch.zeros(N_FRAMES, dtype=torch.bool)
+    if heard > 0:
+        valid[:heard] = True
+    if int(valid.view(-1, 4).all(dim=-1).sum()) < 1:
+        raise RuntimeError(f"crop has no visible patch: {path}")
+    return wave, valid
+
+
+class CropDataset(Dataset):
+    def __init__(self, rows: list[dict[str, Any]], root: Path, seed: int) -> None:
+        self.rows = rows
+        self.root = root
+        self.generator = torch.Generator().manual_seed(int(seed) + 17)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
+        path = audio_path(self.root, self.rows[int(index)])
+        return load_crop(path, self.generator)
+
+
+class IndexBatchSampler:
+    def __init__(self, n_items: int, batch: int, steps: int, seed: int) -> None:
+        if n_items < batch:
+            raise ValueError(f"dataset {n_items} is smaller than batch {batch}")
+        self.n_items = int(n_items)
+        self.batch = int(batch)
+        self.steps = int(steps)
+        self.generator = torch.Generator().manual_seed(int(seed))
+
+    def __iter__(self):
+        order: list[int] = []
+        cursor = 0
+        for _ in range(self.steps):
+            if cursor + self.batch > len(order):
+                order = torch.randperm(self.n_items, generator=self.generator).tolist()
+                cursor = 0
+            yield order[cursor : cursor + self.batch]
+            cursor += self.batch
+
+    def __len__(self) -> int:
+        return self.steps
+
+
+def collate(rows: list[tuple[torch.Tensor, torch.Tensor]]) -> tuple[torch.Tensor, torch.Tensor]:
+    waves = torch.stack([row[0] for row in rows], dim=0)
+    valid = torch.stack([row[1] for row in rows], dim=0)
+    return waves, valid
+
+
+def make_loader(rows: list[dict[str, Any]], batch: int, steps: int, seed: int, workers: int) -> DataLoader:
+    return DataLoader(
+        CropDataset(rows, AUDIO_ROOT, seed),
+        batch_sampler=IndexBatchSampler(len(rows), batch, steps, seed),
+        num_workers=int(workers),
+        pin_memory=False,
+        persistent_workers=False,
+        collate_fn=collate,
+    )
+
+
+def step_fits(batch: int) -> bool:
+    model = CausalLoopEarD(separation=False).cuda()
+    opt = torch.optim.AdamW(model.student_parameters(), lr=LR, weight_decay=WEIGHT_DECAY, betas=(0.9, 0.999))
+    mel = torch.randn(batch, N_FRAMES, N_MELS, device="cuda")
+    valid = torch.ones(batch, N_FRAMES, dtype=torch.bool, device="cuda")
+    valid[:, -PAD_FRAMES:] = False
+    try:
+        model.train()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out = causal_step_loss(model, mel, valid)
+        if not bool(torch.isfinite(out["loss"])):
+            return False
+        opt.zero_grad(set_to_none=True)
+        out["loss"].backward()
+        opt.step()
+        torch.cuda.synchronize()
+        gpu = int(torch.cuda.max_memory_allocated())
+        host = host_bytes()
+        ok = host < HOST_MEM_CEILING and gpu < GPU_MEM_CEILING
+        print(json.dumps({"probe_batch": batch, "ok": ok, "gpu_bytes": gpu, "host_bytes": host}), flush=True)
+        return ok
+    except RuntimeError as exc:
+        if "out of memory" not in str(exc).lower():
+            raise
+        print(json.dumps({"probe_batch": batch, "ok": False, "error": "oom"}), flush=True)
+        return False
+    finally:
+        del model, opt, mel, valid
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def choose_batch() -> int:
+    chosen = 0
+    for batch in (32, 64, 128, 256):
+        if not step_fits(batch):
+            break
+        chosen = batch
+    if chosen == 0:
+        for batch in (16, 8, 4, 2):
+            if step_fits(batch):
+                return batch
+        raise RuntimeError("no batch from 2 through 256 fit in this box")
+    return chosen
+
+
+def extract_h20(rows: list[dict[str, Any]]) -> None:
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        grouped[str(row["shard"])].append(row)
+    written = 0
+    reused = 0
+    for shard, members in sorted(grouped.items()):
+        by_group: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for row in members:
+            by_group[int(row["row_group"])].append(row)
+        local = Path(
+            hf_hub_download(
+                REPACK_REPO,
+                shard,
+                repo_type="dataset",
+                revision=REPACK_REVISION,
+            )
+        )
+        parquet = pq.ParquetFile(local)
+        for group, group_rows in by_group.items():
+            table = parquet.read_row_group(int(group), columns=["freesound_id", "audio"])
+            blob_of = {
+                int(fid): audio
+                for fid, audio in zip(
+                    table.column("freesound_id").to_pylist(),
+                    table.column("audio").to_pylist(),
+                )
+            }
+            for row in group_rows:
+                dest = audio_path(AUDIO_ROOT, row)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.exists():
+                    reused += 1
+                    continue
+                audio = blob_of[int(row["freesound_id"])]
+                blob = audio["bytes"] if isinstance(audio, dict) else audio
+                if not isinstance(blob, (bytes, bytearray)):
+                    raise TypeError(f"audio payload for {row['freesound_id']} is {type(blob)}")
+                dest.write_bytes(blob)
+                info = sf.info(str(dest))
+                if int(info.samplerate) != SR or int(info.channels) != 1:
+                    raise AssertionError(f"{dest} is sr={info.samplerate} ch={info.channels}")
+                written += 1
+            del table, blob_of
+        del parquet
+        blob = local.resolve()
+        local.unlink(missing_ok=True)
+        if blob != local and blob.exists():
+            blob.unlink()
+        print(
+            json.dumps({"shard": shard, "written": written, "reused": reused, "host_bytes": host_bytes()}),
+            flush=True,
+        )
+        gc.collect()
+
+
+def record_of(out: dict[str, torch.Tensor], step: int, lr: float, ema: float, grad_norm: float) -> dict[str, float | int]:
+    row: dict[str, float | int] = {
+        "step": int(step),
+        "lr": float(lr),
+        "ema": float(ema),
+        "grad_norm": float(grad_norm),
+    }
+    for key, value in out.items():
+        if torch.is_tensor(value) and value.ndim == 0:
+            row[key] = float(value.detach().float().cpu())
+    return row
+
+
+def save_torch(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(payload, path)
+
+
+def copy_attention_stem(stem: nn.Module, state: dict[str, torch.Tensor]) -> None:
+    stem.patch.load_state_dict({"weight": state["patch.weight"], "bias": state["patch.bias"]})
+    with torch.no_grad():
+        stem.pos_freq.copy_(state["pos_freq"])
+        stem.norm.weight.copy_(state["norm.weight"])
+        stem.norm.bias.copy_(state["norm.bias"])
+    for index, block in enumerate(stem.blocks):
+        prefix = f"blocks.{index}."
+        sub = {key[len(prefix) :]: value for key, value in state.items() if key.startswith(prefix)}
+        if not sub:
+            raise KeyError(f"attention checkpoint has no {prefix}")
+        block.load_state_dict(sub)
+
+
+def train_run(
+    name: str,
+    rows: list[dict[str, Any]],
+    batch: int,
+    workers: int,
+    mel_bank: nn.Module,
+    mean: torch.Tensor,
+    std: torch.Tensor,
+    build: Callable[[], nn.Module],
+    loss_fn: Callable[..., dict[str, torch.Tensor]],
+    use_mix: bool,
+    warm_state: dict[str, torch.Tensor] | None,
+) -> dict[str, Any]:
+    set_seed(SEED)
+    model = build().cuda()
+    if warm_state is not None:
+        copy_attention_stem(model.encoder.stem, warm_state)
+        model.reset_teacher()
+    opt = torch.optim.AdamW(model.student_parameters(), lr=LR, weight_decay=WEIGHT_DECAY, betas=(0.9, 0.999))
+    mix_gen = torch.Generator().manual_seed(SEED + 404)
+    loader = make_loader(rows, batch, STEPS, SEED, workers)
+    log_path = ROOT / "results" / f"{name}.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    step50: dict[str, Any] | None = None
+    aborted = False
+    wall0 = time.perf_counter()
+    completed = 0
+    with log_path.open("w", encoding="utf-8") as handle:
+        for step, (waves, frame_valid) in enumerate(loader):
+            if reserve_reached():
+                print(json.dumps({"reserve_stop": name, "completed_steps": int(step)}), flush=True)
+                break
+            waves = waves.cuda()
+            frame_valid = frame_valid.cuda()
+            mel = mels_from_waves(waves, frame_valid, mel_bank, mean, std)
+            mix_mel = None
+            mix_valid = None
+            mix_rows = None
+            mix_partners = None
+            if use_mix:
+                mix_rows, mix_partners = mix_selection(int(waves.shape[0]), mix_gen)
+                if int(mix_rows.numel()) > 0:
+                    mixed, _scale, _snr = mix_selected_waveforms(waves, mix_rows, mix_partners, mix_gen)
+                    mix_valid = frame_valid[mix_rows] | frame_valid[mix_partners]
+                    mix_mel = mels_from_waves(mixed, mix_valid, mel_bank, mean, std)
+            model.train()
+            lr = lr_at(step, STEPS)
+            set_lr(opt, lr)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                if use_mix:
+                    out = loss_fn(
+                        model,
+                        mel,
+                        frame_valid,
+                        step=step,
+                        mix_mel=mix_mel,
+                        mix_frame_valid=mix_valid,
+                        mix_rows=mix_rows if mix_mel is not None else None,
+                        mix_partners=mix_partners if mix_mel is not None else None,
+                    )
+                else:
+                    out = loss_fn(model, mel, frame_valid)
+            finite = bool(torch.isfinite(out["loss"]).all())
+            grad_norm = 0.0
+            if finite:
+                opt.zero_grad(set_to_none=True)
+                out["loss"].backward()
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.student_parameters(), GRAD_CLIP))
+                opt.step()
+                momentum = ema_at(step, STEPS)
+                model.ema_update(momentum)
+            else:
+                momentum = ema_at(step, STEPS)
+                opt.zero_grad(set_to_none=True)
+            finished = step + 1
+            completed = finished
+            row = record_of(out, step, lr, momentum, grad_norm)
+            row["finite"] = int(finite)
+            row["batch"] = int(batch)
+            row["workers"] = int(workers)
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+            if finished % 10 == 0 or finished == 50 or not finite:
+                handle.flush()
+                print(
+                    f"{name} step {finished} loss {row.get('loss')} finite {finite} batch {batch}",
+                    flush=True,
+                )
+            if finished == 50:
+                step50 = {
+                    "name": name,
+                    "finished": 50,
+                    "batch": int(batch),
+                    "workers": int(workers),
+                    "finite": bool(finite),
+                    "loss": row.get("loss"),
+                    "record": row,
+                    "wall_s": time.perf_counter() - wall0,
+                }
+                write_json(ROOT / "results" / f"{name}_step50.json", step50)
+                if name == "run1_ctrl_256":
+                    write_json(ROOT / "results" / "run1_step50_ready.json", step50)
+                if not finite:
+                    aborted = True
+                    print(json.dumps({"abort": name, "reason": "step 50 is non-finite", "batch": batch}), flush=True)
+                    break
+            if finished in SAVE_STEPS and finite:
+                ckpt = {
+                    "step": finished,
+                    "name": name,
+                    "batch": int(batch),
+                    "encoder": {key: value.detach().cpu() for key, value in model.encoder.state_dict().items()},
+                }
+                save_torch(ROOT / "checkpoints" / f"{name}_step{finished}.pt", ckpt)
+                print(json.dumps({"checkpoint": finished, "name": name}), flush=True)
+    result = {"name": name, "aborted": aborted, "step50": step50, "completed": int(completed)}
+    del model, opt, loader
+    gc.collect()
+    torch.cuda.empty_cache()
+    return result
+
+
+def attention_builder() -> CausalLoopEarD:
+    return CausalLoopEarD(separation=False)
+
+
+def slot_builder() -> SlotLoopEar:
+    return SlotLoopEar(encoder_builder=SlotEncoder)
+
+
+def background_builder() -> SlotLoopEar:
+    def build() -> SlotEncoder:
+        return SlotEncoder(slot_layer=BackgroundSlotLayer())
+
+    return SlotLoopEar(encoder_builder=build)
+
+
+def convglu_builder() -> SlotLoopEar:
+    def build() -> SlotEncoder:
+        return SlotEncoder(stem=ConvGLUStem(), slot_layer=CausalSlotLayer())
+
+    return SlotLoopEar(encoder_builder=build)
+
+
+def load_rows() -> list[dict[str, Any]]:
+    manifest = load_manifest(MANIFEST)
+    rows = items_for(manifest, "h20")
+    assert_train_rows(rows)
+    digest = sha256_of_ids(rows)
+    if digest != H20_ID_SHA or digest != manifest["subset_id_sha256"]["h20"]:
+        raise SystemExit(f"h20 id hash {digest}")
+    if len(rows) != 7405:
+        raise SystemExit(f"h20 clip count {len(rows)}")
+    duration = sum(float(row["duration_s"]) for row in rows)
+    if abs(duration - H20_SECONDS) > 30.0:
+        raise SystemExit(f"h20 duration {duration}")
+    return rows
+
+
+def _forward_pool(encoder: nn.Module, mel: torch.Tensor, frame_valid: torch.Tensor) -> torch.Tensor:
+    visible = visible_from_frames(frame_valid)
+    if isinstance(encoder, CausalLoopEarDEncoder):
+        grid, _summary = encoder(mel, visible)
+        return l2_normalize(frequency_pool(grid))
+    slots, _summary = encoder(mel, visible)
+    return l2_normalize(slots.mean(dim=2))
+
+
+def eval_one(
+    name: str,
+    kind: str,
+    rows: list[dict[str, Any]],
+    mel_bank: nn.Module,
+    mean: torch.Tensor,
+    std: torch.Tensor,
+) -> dict[str, Any]:
+    exact = ROOT / "checkpoints" / f"{name}_step{STEPS}.pt"
+    if exact.exists():
+        path = exact
+    else:
+        found = sorted((ROOT / "checkpoints").glob(f"{name}_step*.pt"))
+        path = found[-1] if found else exact
+    if not path.exists():
+        return {"name": name, "missing": True}
+    state = torch.load(path, map_location="cpu", weights_only=True)["encoder"]
+    built = {
+        "attention": attention_builder,
+        "slot": slot_builder,
+        "background": background_builder,
+        "convglu": convglu_builder,
+    }[kind]()
+    built.encoder.load_state_dict(state)
+    encoder = built.encoder.cuda().eval()
+    loader = make_loader(rows, 32, 4, SEED + 1009, 0)
+    cos_sum = 0.0
+    cos_n = 0
+    slot_cos = 0.0
+    slot_n = 0
+    silent_norm = 0.0
+    scramble_cos = 0.0
+    batches = 0
+    for waves, frame_valid in loader:
+        if reserve_reached():
+            break
+        waves = waves.cuda()
+        frame_valid = frame_valid.cuda()
+        mel = mels_from_waves(waves, frame_valid, mel_bank, mean, std)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            pooled = _forward_pool(encoder, mel, frame_valid).float()
+            valid_time = time_valid_from_frames(frame_valid)
+            sim = torch.einsum("btd,bsd->bts", pooled, pooled)
+            eye = torch.eye(int(pooled.shape[1]), device=pooled.device, dtype=torch.bool)
+            mask = valid_time[:, :, None] & valid_time[:, None, :] & ~eye.view(1, -1, -1)
+            if bool(mask.any()):
+                cos_sum += float(sim[mask].sum())
+                cos_n += int(mask.sum())
+            scrambled = make_order_negative(mel, 4, frame_valid)
+            if isinstance(scrambled, tuple):
+                mel_perm, valid_perm = scrambled
+                other = _forward_pool(encoder, mel_perm, valid_perm).float()
+                scramble_cos += float((pooled * other).sum(dim=-1).mean())
+            zeros = torch.zeros_like(mel)
+            silent = _forward_pool(encoder, zeros, frame_valid).float()
+            silent_norm += float(silent.norm(dim=-1).mean())
+            if kind != "attention":
+                visible = visible_from_frames(frame_valid)
+                slots, _summary = encoder(mel, visible)
+                _hinge, mean_cos = slot_diversity_stats(slots, valid_time)
+                slot_cos += float(mean_cos.detach())
+                slot_n += 1
+        batches += 1
+    row = {
+        "name": name,
+        "kind": kind,
+        "checkpoint": path.name,
+        "batches": batches,
+        "offdiag_cosine": None if cos_n == 0 else cos_sum / float(cos_n),
+        "scramble_cosine": None if batches == 0 else scramble_cos / float(batches),
+        "silent_norm": None if batches == 0 else silent_norm / float(batches),
+        "mean_slot_cosine": None if slot_n == 0 else slot_cos / float(slot_n),
+    }
+    del built, encoder
+    gc.collect()
+    torch.cuda.empty_cache()
+    return row
+
+
+def eval_saved(rows: list[dict[str, Any]], mel_bank: nn.Module, mean: torch.Tensor, std: torch.Tensor) -> None:
+    kinds = (
+        ("run1_ctrl_256", "attention"),
+        ("run2_slot_warm", "slot"),
+        ("run3_slot_bg", "background"),
+        ("run4_convglu_slot", "convglu"),
+    )
+    rows_out = []
+    for name, kind in kinds:
+        if reserve_reached():
+            print(json.dumps({"eval_skipped": name, "reason": "reserve"}), flush=True)
+            break
+        row = eval_one(name, kind, rows, mel_bank, mean, std)
+        rows_out.append(row)
+        print(json.dumps({"eval": row}), flush=True)
+    write_json(ROOT / "results" / "capped_eval.json", {"runs": rows_out})
+
+
+def main() -> None:
+    os.environ.setdefault("HF_HUB_CACHE", str(ROOT / "hf-cache"))
+    torch.set_num_threads(1)
+    torch.backends.cudnn.benchmark = True
+    grid = apply_four_second_grid()
+    if spec_mod.N_FRAMES != 400 or spec_mod.GRID_T != 100 or spec_mod.CROP_SAMPLES != 64000:
+        raise SystemExit(f"4.0 s grid did not apply: {grid} spec {spec_mod.N_FRAMES}")
+    print(json.dumps({"grid": grid, "steps": STEPS, "batch": BATCH, "workers": WORKERS}), flush=True)
+    rows = load_rows()
+    missing = [int(row["freesound_id"]) for row in rows if not audio_path(AUDIO_ROOT, row).exists()]
+    if missing:
+        extract_h20(rows)
+    frontend = load_frontend_config(FRONTEND)
+    mean = torch.tensor(frontend["mean"], dtype=torch.float32, device="cuda")
+    std = torch.tensor(frontend["std"], dtype=torch.float32, device="cuda")
+    mel_bank = build_mel().cuda().eval()
+    warm_path = ROOT / "checkpoints" / "run1_ctrl_256_step2500.pt"
+    if not warm_path.exists() and not reserve_reached():
+        train_run(
+            "run1_ctrl_256",
+            rows,
+            BATCH,
+            WORKERS,
+            mel_bank,
+            mean,
+            std,
+            attention_builder,
+            causal_step_loss,
+            False,
+            None,
+        )
+    warm_state = None
+    if warm_path.exists():
+        warm_state = torch.load(warm_path, map_location="cpu", weights_only=True)["encoder"]
+    if warm_state is not None:
+        if not reserve_reached():
+            train_run(
+                "run2_slot_warm",
+                rows,
+                BATCH,
+                WORKERS,
+                mel_bank,
+                mean,
+                std,
+                slot_builder,
+                slot_step_loss,
+                True,
+                warm_state,
+            )
+        if not reserve_reached():
+            train_run(
+                "run3_slot_bg",
+                rows,
+                BATCH,
+                WORKERS,
+                mel_bank,
+                mean,
+                std,
+                background_builder,
+                slot_step_loss,
+                True,
+                warm_state,
+            )
+    if not reserve_reached():
+        train_run(
+            "run4_convglu_slot",
+            rows,
+            BATCH,
+            WORKERS,
+            mel_bank,
+            mean,
+            std,
+            convglu_builder,
+            slot_step_loss,
+            True,
+            None,
+        )
+    eval_saved(rows, mel_bank, mean, std)
+    write_json(ROOT / "results" / "train_done.json", {"finished_at": datetime.now(timezone.utc).isoformat()})
+
+
+if __name__ == "__main__":
+    main()
