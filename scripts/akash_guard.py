@@ -53,6 +53,9 @@ EXTRA_LOGS: list[Path] = []
 RUN_NAMES = ("run1_ctrl_256", "run2_slot_warm", "run3_slot_bg", "run4_convglu_slot")
 TABLE_PATH = STORE / "docs" / "akash-1000-table.md"
 PARTIAL_BOX = REAL_DIR / "box"
+SCALE_DIR = STORE / "internal" / "akash-5000"
+SCALE_CHECKPOINTS = SCALE_DIR / "checkpoints"
+FINAL_CHECKPOINTS = tuple(f"{name}_step5000.pt" for name in RUN_NAMES)
 
 
 def utc_now() -> str:
@@ -871,6 +874,97 @@ def write_1000_table(box: Path, lease: dict) -> bool:
     return all_finite and scores_path.exists() and (box / "results" / "train_done.json").exists()
 
 
+def remote_names(host: str, port: int, directory: str) -> list[str]:
+    text = ssh_text(host, port, f"ls -1 {directory} 2>/dev/null || true", 30)
+    names = []
+    for line in text.splitlines():
+        name = line.strip().split("/")[-1]
+        if not name or " " in name or name.startswith("bash"):
+            continue
+        names.append(name)
+    return names
+
+
+def pull_named(host: str, port: int, directory: str, name: str, dest: Path) -> bool:
+    if not name or "/" in name or name.startswith("."):
+        return False
+    if dest.exists() and dest.stat().st_size > 0 and name.endswith(".pt"):
+        return True
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_name(dest.name + ".partial")
+    try:
+        with partial.open("wb") as handle:
+            result = subprocess.run(
+                ["timeout", "120", *ssh_base(host, port), f"tar czf - -C {directory} {name}"],
+                check=False,
+                stdout=handle,
+                stderr=subprocess.PIPE,
+            )
+    except OSError as exc:
+        log(f"checkpoint write failed {name} errno {exc.errno}")
+        partial.unlink(missing_ok=True)
+        return False
+    if result.returncode != 0 or not partial.exists() or partial.stat().st_size == 0:
+        partial.unlink(missing_ok=True)
+        return False
+    staging = dest.parent / f".unpack-{name}"
+    if staging.exists():
+        shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True)
+    unpacked = subprocess.run(["tar", "xzf", str(partial), "-C", str(staging)], check=False, capture_output=True)
+    got = staging / name
+    if unpacked.returncode != 0 or not got.exists() or got.stat().st_size == 0:
+        shutil.rmtree(staging, ignore_errors=True)
+        partial.unlink(missing_ok=True)
+        return False
+    store_copy_file(got, dest)
+    shutil.rmtree(staging, ignore_errors=True)
+    partial.unlink(missing_ok=True)
+    log(f"stored {dest.name} {dest.stat().st_size}")
+    return True
+
+
+SEEN_SIZES: dict[str, int] = {}
+
+
+def stable_checkpoints(host: str, port: int) -> list[str]:
+    text = ssh_text(host, port, "stat -c '%n %s' /workspace/loopear/checkpoints/*.pt 2>/dev/null || true", 30)
+    ready = []
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) != 2 or not parts[0].endswith(".pt"):
+            continue
+        name = parts[0].rsplit("/", 1)[-1]
+        try:
+            size = int(parts[1])
+        except ValueError:
+            continue
+        if SEEN_SIZES.get(name) == size and size > 1_000_000:
+            ready.append(name)
+        SEEN_SIZES[name] = size
+    return ready
+
+
+def pull_scale_progress(host: str, port: int) -> int:
+    fresh = 0
+    for name in stable_checkpoints(host, port):
+        dest = SCALE_CHECKPOINTS / name
+        if dest.exists() and dest.stat().st_size > 1_000_000:
+            continue
+        if pull_named(host, port, "/workspace/loopear/checkpoints", name, dest):
+            fresh += 1
+    for name in remote_names(host, port, "/workspace/loopear/results"):
+        if not (name.endswith(".jsonl") or name.endswith(".json")):
+            continue
+        pull_named(host, port, "/workspace/loopear/results", name, SCALE_DIR / "results" / name)
+    pull_named(host, port, "/workspace/loopear", "run.log", SCALE_DIR / "run.log")
+    return fresh
+
+
+def finals_ready() -> bool:
+    return all((SCALE_CHECKPOINTS / name).exists() and (SCALE_CHECKPOINTS / name).stat().st_size > 1_000_000 for name in FINAL_CHECKPOINTS)
+
+
 def run_leased(
     dest: Path,
     hours: int,
@@ -879,6 +973,7 @@ def run_leased(
     extra: dict[str, str],
     preload: list[str] | None,
     make_table: bool,
+    watch_checkpoints: bool = False,
 ) -> bool:
     if dest not in EXTRA_LOGS:
         EXTRA_LOGS.append(dest)
@@ -908,28 +1003,53 @@ def run_leased(
         launch_trainer(host, port, lease["dseq"], steps, extra)
         last_copy = ""
         while time.time() < deadline:
-            copied = pull_tree(host, port, dest)
-            beat = read_remote_heartbeat(dest)
+            if watch_checkpoints:
+                fresh = pull_scale_progress(host, port)
+                beat = {}
+                heart = SCALE_DIR / "results" / "heartbeat.json"
+                if heart.exists():
+                    try:
+                        beat = json.loads(heart.read_text(encoding="utf-8"))
+                    except json.JSONDecodeError:
+                        beat = {}
+                copied = fresh >= 0
+                done = finals_ready()
+            else:
+                copied = pull_tree(host, port, dest)
+                beat = read_remote_heartbeat(dest)
+                done = (dest / "box" / "results" / "scores.json").exists() and (dest / "box" / "results" / "train_done.json").exists()
             last_copy = append_heartbeat(dest, lease["dseq"], beat, copied, last_copy)
-            done = (dest / "box" / "results" / "scores.json").exists() and (dest / "box" / "results" / "train_done.json").exists()
-            status = ssh_text(host, port, "kill -0 $(cat /workspace/loopear/train.pid) && echo ALIVE || echo DEAD", 20)
+            status = ssh_text(
+                host,
+                port,
+                "stat=$(ps -p $(cat /workspace/loopear/train.pid) -o stat= 2>/dev/null || echo GONE); case $stat in Z*|GONE) echo DEAD;; *) echo ALIVE;; esac",
+                20,
+            )
             if "ALIVE" in status:
                 alive = "yes"
             elif "DEAD" in status:
                 alive = "no"
             else:
                 alive = "unknown"
-            log(f"step {beat.get('step')} name {beat.get('name')} copy {copied} alive {alive}")
+            log(f"step {beat.get('step')} name {beat.get('name')} copy {copied} alive {alive} finals {finals_ready() if watch_checkpoints else ''}")
             if done or alive == "no":
-                pull_tree(host, port, dest)
-                append_heartbeat(dest, lease["dseq"], read_remote_heartbeat(dest), True, last_copy)
-                finished = done
+                if watch_checkpoints:
+                    pull_scale_progress(host, port)
+                    finished = finals_ready()
+                else:
+                    pull_tree(host, port, dest)
+                    append_heartbeat(dest, lease["dseq"], read_remote_heartbeat(dest), True, last_copy)
+                    finished = done
                 break
-            time.sleep(120)
+            time.sleep(20 if watch_checkpoints else 120)
         else:
             log("wall clock reached; copying before close")
-            pull_tree(host, port, dest)
-            append_heartbeat(dest, lease["dseq"], read_remote_heartbeat(dest), True, last_copy)
+            if watch_checkpoints:
+                pull_scale_progress(host, port)
+                finished = finals_ready()
+            else:
+                pull_tree(host, port, dest)
+                append_heartbeat(dest, lease["dseq"], read_remote_heartbeat(dest), True, last_copy)
         if make_table:
             finished = write_1000_table(dest / "box", lease)
     finally:
@@ -986,15 +1106,21 @@ def run_finish() -> bool:
     )
 
 
-def run_compare() -> bool:
+def run_scale() -> bool:
     return run_leased(
-        STORE / "internal" / "akash-5000",
+        SCALE_DIR,
         12,
-        11 * 60 * 60,
+        (11 * 60 + 30) * 60,
         5000,
-        {"LOOPEAR_BATCH": "256", "LOOPEAR_COMPILE": "1", "LOOPEAR_LR": "0.0006"},
+        {
+            "LOOPEAR_BATCH": "256",
+            "LOOPEAR_COMPILE": "1",
+            "LOOPEAR_LR": "0.0006",
+            "LOOPEAR_SKIP_BOX_EVAL": "1",
+        },
         None,
         False,
+        True,
     )
 
 
@@ -1018,12 +1144,10 @@ def main() -> None:
     import atexit
     atexit.register(_close_active)
     os.chdir(REPO)
-    finished = run_finish()
-    if not finished:
-        log("1000-step table is not a full finite pass; 5000-step lease not started")
-        raise SystemExit(1)
-    log("1000-step runs are finite; starting the 5000-step comparison")
-    if not run_compare():
+    if "--scale-5000" not in sys.argv:
+        raise SystemExit("pass --scale-5000 to train the four 5000-step runs")
+    if not run_scale():
+        log("5000-step checkpoints were not all stored")
         raise SystemExit(1)
 
 

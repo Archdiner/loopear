@@ -933,6 +933,20 @@ def main() -> None:
             True,
             None,
         )
+    if os.environ.get("LOOPEAR_SKIP_BOX_EVAL") == "1":
+        write_json(
+            ROOT / "results" / "train_done.json",
+            {
+                "batch": batch,
+                "box_eval": False,
+                "compile_slots": os.environ.get("LOOPEAR_COMPILE") == "1",
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "lr": float(spec_mod.LR),
+                "steps": STEPS,
+                "workers": workers,
+            },
+        )
+        return
     eval_saved(rows, mel_bank, mean, std)
     write_json(
         ROOT / "results" / "train_done.json",
