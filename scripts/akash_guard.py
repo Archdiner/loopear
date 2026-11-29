@@ -561,7 +561,7 @@ def install_python(host: str, port: int) -> None:
     result = ssh(
         host,
         port,
-        "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq libsndfile1 && /opt/conda/bin/pip install -q huggingface-hub==0.29.3 soundfile==0.13.1 safetensors==0.5.3 pyarrow scikit-learn==1.6.1 scipy && /opt/conda/bin/python -c 'import sklearn,soundfile,pyarrow'",
+        "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq libsndfile1 gcc g++ && /opt/conda/bin/pip install -q huggingface-hub==0.29.3 soundfile==0.13.1 safetensors==0.5.3 pyarrow scikit-learn==1.6.1 scipy && /opt/conda/bin/python -c 'import sklearn,soundfile,pyarrow'",
         timeout=600,
     )
     if result.returncode != 0:
@@ -743,6 +743,8 @@ def run_smoke() -> bool:
 
 def launch_trainer(host: str, port: int, dseq: str, steps: int, extra: dict[str, str]) -> None:
     payload = {
+        "CC": "gcc",
+        "CXX": "g++",
         "HF_HUB_CACHE": "/workspace/loopear/hf-cache",
         "LOOPEAR_DSEQ": str(dseq),
         "LOOPEAR_SAVE_EVERY": str(SAVE_EVERY),
