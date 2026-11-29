@@ -245,9 +245,19 @@ def memory_allowance() -> int:
     return int(text)
 
 
+def shm_bytes() -> int:
+    try:
+        info = os.statvfs("/dev/shm")
+    except OSError:
+        return 0
+    return int(info.f_frsize) * int(info.f_blocks)
+
+
 def resolve_workers() -> int:
     if "LOOPEAR_WORKERS" in os.environ:
         return max(0, int(os.environ["LOOPEAR_WORKERS"]))
+    if shm_bytes() < 256 * 1024 * 1024:
+        return 0
     cpus = cpu_allowance()
     if cpus <= 1:
         return 0

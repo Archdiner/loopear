@@ -1230,6 +1230,7 @@ def run_scale() -> bool:
             "LOOPEAR_RESUME_NAME": "run1_ctrl_256",
             "LOOPEAR_RESUME_STEP": "3400",
             "LOOPEAR_SKIP_BOX_EVAL": "1",
+            "LOOPEAR_WORKERS": "0",
         },
         [
             "checkpoints/run1_ctrl_256_step3400.pt",
