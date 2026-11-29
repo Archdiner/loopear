@@ -292,10 +292,24 @@ def accept_bid(row: dict) -> None:
             }
         ]
     }
-    status, payload = request("POST", "/v1/leases", body)
-    if status not in (200, 201):
-        raise RuntimeError(f"accept failed {status} {json.dumps(scrub(payload))[:400]}")
-    log(f"accepted provider {ident.get('provider')} dseq {ident.get('dseq')}")
+    last_status = 0
+    last_payload: dict | str = {}
+    for attempt in range(4):
+        status, payload = request("POST", "/v1/leases", body)
+        last_status, last_payload = status, payload
+        if status in (200, 201):
+            log(f"accepted provider {ident.get('provider')} dseq {ident.get('dseq')}")
+            return
+        view_status, view = request("GET", f"/v1/deployments/{body['leases'][0]['dseq']}")
+        leases = ((view.get("data") or {}).get("leases") or []) if isinstance(view, dict) else []
+        if any(item.get("state") == "active" for item in leases):
+            log(f"accepted provider {ident.get('provider')} dseq {ident.get('dseq')} after status {status}")
+            return
+        if status not in (429, 502, 503, 504):
+            break
+        log(f"accept status {status} attempt {attempt + 1} readback {view_status}")
+        time.sleep(2 ** attempt)
+    raise RuntimeError(f"accept failed {last_status} {json.dumps(scrub(last_payload))[:400]}")
 
 
 def find_uri(obj) -> str | None:
