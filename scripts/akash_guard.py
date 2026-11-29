@@ -52,7 +52,7 @@ ACTIVE: dict[str, str] = {}
 EXTRA_LOGS: list[Path] = []
 RUN_NAMES = ("run1_ctrl_256", "run2_slot_warm", "run3_slot_bg", "run4_convglu_slot")
 TABLE_PATH = STORE / "docs" / "akash-1000-table.md"
-PARTIAL_BOX = REAL_DIR / "box-through-run4-step800"
+PARTIAL_BOX = REAL_DIR / "box"
 
 
 def utc_now() -> str:
@@ -571,24 +571,20 @@ def pull_tree(host: str, port: int, dest: Path) -> bool:
         partial.unlink(missing_ok=True)
         return False
     archive = dest / "latest.tar.gz"
-    partial.replace(archive)
     staging = dest / "box-staging"
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
-    unpacked = subprocess.run(["tar", "xzf", str(archive), "-C", str(staging)], check=False, capture_output=True)
+    unpacked = subprocess.run(["tar", "xzf", str(partial), "-C", str(staging)], check=False, capture_output=True)
     if unpacked.returncode != 0:
         log("copy extract failed")
         shutil.rmtree(staging, ignore_errors=True)
+        partial.unlink(missing_ok=True)
         return False
-    live = dest / "box"
-    previous = dest / "box-previous"
-    if previous.exists():
-        shutil.rmtree(previous)
-    if live.exists():
-        live.rename(previous)
-    staging.rename(live)
-    shutil.rmtree(previous, ignore_errors=True)
+    store_copy_tree(staging, dest / "box")
+    shutil.rmtree(staging, ignore_errors=True)
+    store_copy_file(partial, archive)
+    partial.unlink(missing_ok=True)
     return True
 
 
@@ -774,14 +770,29 @@ def push_files(host: str, port: int, source: Path, names: list[str]) -> None:
         raise RuntimeError(f"preload failed {result.stderr.decode(errors='replace')[:300]}")
 
 
+def store_copy_file(source: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with source.open("rb") as inp, dest.open("wb") as out:
+        while True:
+            chunk = inp.read(1024 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+
+
+def store_copy_tree(source: Path, dest: Path) -> None:
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    for item in source.rglob("*"):
+        target = dest / item.relative_to(source)
+        if item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif item.is_file():
+            store_copy_file(item, target)
+
+
 def preserve_partial() -> Path:
-    source = REAL_DIR / "box"
-    if source.exists() and not PARTIAL_BOX.exists():
-        source.rename(PARTIAL_BOX)
-    archive = REAL_DIR / "latest.tar.gz"
-    kept = REAL_DIR / "through-run4-step800.tar.gz"
-    if archive.exists() and not kept.exists():
-        archive.rename(kept)
     needed = PARTIAL_BOX / "checkpoints" / "run1_ctrl_256_step1000.pt"
     if not needed.exists():
         raise SystemExit("saved run 1 checkpoint is missing; completion not started")
