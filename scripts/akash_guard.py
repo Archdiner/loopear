@@ -49,6 +49,10 @@ SMOKE_CHECKS = (
 )
 
 ACTIVE: dict[str, str] = {}
+EXTRA_LOGS: list[Path] = []
+RUN_NAMES = ("run1_ctrl_256", "run2_slot_warm", "run3_slot_bg", "run4_convglu_slot")
+TABLE_PATH = STORE / "docs" / "akash-1000-table.md"
+PARTIAL_BOX = REAL_DIR / "box-through-run4-step800"
 
 
 def utc_now() -> str:
@@ -60,7 +64,7 @@ def log(message: str) -> None:
         message = "redacted"
     line = f"{utc_now()} {message}"
     print(line, flush=True)
-    for folder in (SMOKE_DIR, REAL_DIR):
+    for folder in (SMOKE_DIR, REAL_DIR, *EXTRA_LOGS):
         try:
             folder.mkdir(parents=True, exist_ok=True)
             with (folder / "guard.log").open("a", encoding="utf-8") as handle:
@@ -549,22 +553,43 @@ def install_python(host: str, port: int) -> None:
 
 def pull_tree(host: str, port: int, dest: Path) -> bool:
     dest.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        ["timeout", "50", *ssh_base(host, port), "/opt/conda/bin/python -c 'import os,subprocess,pathlib; os.chdir(\"/workspace/loopear\"); files=[p for p in (\"results\",\"checkpoints\",\"run.log\") if pathlib.Path(p).exists()]; raise SystemExit(subprocess.call([\"tar\",\"czf\",\"-\",*files]))'"],
-        check=False,
-        capture_output=True,
-    )
-    if result.returncode != 0 or not result.stdout:
+    partial = dest / "latest.tar.gz.partial"
+    try:
+        with partial.open("wb") as handle:
+            result = subprocess.run(
+                ["timeout", "300", *ssh_base(host, port), "/opt/conda/bin/python -c 'import os,subprocess,pathlib; os.chdir(\"/workspace/loopear\"); files=[p for p in (\"results\",\"checkpoints\",\"run.log\") if pathlib.Path(p).exists()]; raise SystemExit(subprocess.call([\"tar\",\"czf\",\"-\",*files]))'"],
+                check=False,
+                stdout=handle,
+                stderr=subprocess.PIPE,
+            )
+    except OSError as exc:
+        log(f"copy write failed errno {exc.errno}")
+        partial.unlink(missing_ok=True)
+        return False
+    if result.returncode != 0 or not partial.exists() or partial.stat().st_size == 0:
         log(f"copy failed rc {result.returncode}")
+        partial.unlink(missing_ok=True)
         return False
     archive = dest / "latest.tar.gz"
-    archive.write_bytes(result.stdout)
-    extract = dest / "box"
-    if extract.exists():
-        shutil.rmtree(extract)
-    extract.mkdir(parents=True)
-    unpacked = subprocess.run(["tar", "xzf", str(archive), "-C", str(extract)], check=False, capture_output=True)
-    return unpacked.returncode == 0
+    partial.replace(archive)
+    staging = dest / "box-staging"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    unpacked = subprocess.run(["tar", "xzf", str(archive), "-C", str(staging)], check=False, capture_output=True)
+    if unpacked.returncode != 0:
+        log("copy extract failed")
+        shutil.rmtree(staging, ignore_errors=True)
+        return False
+    live = dest / "box"
+    previous = dest / "box-previous"
+    if previous.exists():
+        shutil.rmtree(previous)
+    if live.exists():
+        live.rename(previous)
+    staging.rename(live)
+    shutil.rmtree(previous, ignore_errors=True)
+    return True
 
 
 def read_remote_heartbeat(dest: Path) -> dict:
@@ -699,25 +724,29 @@ def run_smoke() -> bool:
             close_deployment(dseq)
 
 
-def launch_trainer(host: str, port: int, dseq: str) -> None:
+def launch_trainer(host: str, port: int, dseq: str, steps: int, extra: dict[str, str]) -> None:
+    payload = {
+        "HF_HUB_CACHE": "/workspace/loopear/hf-cache",
+        "LOOPEAR_DSEQ": str(dseq),
+        "LOOPEAR_SAVE_EVERY": str(SAVE_EVERY),
+        "LOOPEAR_STEPS": str(steps),
+        "MKL_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "PYTHONPATH": "/workspace/loopear",
+    }
+    payload.update({key: str(value) for key, value in extra.items()})
     command = (
-        "LOOPEAR_DSEQ=%s /opt/conda/bin/python - << 'PY'\n"
-        "import os, subprocess\n"
+        "/opt/conda/bin/python - << 'PY'\n"
+        "import json, os, subprocess\n"
         "from pathlib import Path\n"
         "env = os.environ.copy()\n"
-        "env['PYTHONPATH'] = '/workspace/loopear'\n"
-        "env['OMP_NUM_THREADS'] = '1'\n"
-        "env['MKL_NUM_THREADS'] = '1'\n"
-        "env['HF_HUB_CACHE'] = '/workspace/loopear/hf-cache'\n"
-        "env['LOOPEAR_DSEQ'] = os.environ['LOOPEAR_DSEQ']\n"
-        "env['LOOPEAR_STEPS'] = '%s'\n"
-        "env['LOOPEAR_SAVE_EVERY'] = '%s'\n"
+        f"env.update(json.loads({json.dumps(json.dumps(payload))}))\n"
         "log = open('/workspace/loopear/run.log', 'ab', buffering=0)\n"
         "proc = subprocess.Popen(['/opt/conda/bin/python', '-u', 'scripts/overnight_4090.py'], cwd='/workspace/loopear', env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)\n"
         "Path('/workspace/loopear/train.pid').write_text(str(proc.pid))\n"
         "print(proc.pid)\n"
         "PY"
-    ) % (dseq, MATCHED_STEPS, SAVE_EVERY)
+    )
     text = ssh_text(host, port, command, 30)
     log(f"trainer launch {text.strip()[:200]}")
     time.sleep(2)
@@ -726,16 +755,130 @@ def launch_trainer(host: str, port: int, dseq: str) -> None:
         raise RuntimeError(f"trainer did not stay up {alive[:200]}")
 
 
-def run_real() -> None:
-    smoke_path = SMOKE_DIR / "smoke.json"
-    if not smoke_path.exists() or not smoke_record_ok(json.loads(smoke_path.read_text(encoding="utf-8"))):
-        raise SystemExit("smoke file is missing or a check failed; real run not started")
+def push_files(host: str, port: int, source: Path, names: list[str]) -> None:
+    missing = [name for name in names if not (source / name).exists()]
+    if missing:
+        raise RuntimeError(f"preload missing {missing[:4]}")
+    ssh(host, port, "mkdir -p /workspace/loopear/checkpoints /workspace/loopear/results", timeout=30)
+    tar = subprocess.Popen(["tar", "czf", "-", "-C", str(source), *names], stdout=subprocess.PIPE)
+    result = subprocess.run(
+        ["timeout", "180", *ssh_base(host, port), "tar xzf - -C /workspace/loopear"],
+        stdin=tar.stdout,
+        check=False,
+        capture_output=True,
+    )
+    if tar.stdout:
+        tar.stdout.close()
+    tar.wait()
+    if result.returncode != 0:
+        raise RuntimeError(f"preload failed {result.stderr.decode(errors='replace')[:300]}")
+
+
+def preserve_partial() -> Path:
+    source = REAL_DIR / "box"
+    if source.exists() and not PARTIAL_BOX.exists():
+        source.rename(PARTIAL_BOX)
+    archive = REAL_DIR / "latest.tar.gz"
+    kept = REAL_DIR / "through-run4-step800.tar.gz"
+    if archive.exists() and not kept.exists():
+        archive.rename(kept)
+    needed = PARTIAL_BOX / "checkpoints" / "run1_ctrl_256_step1000.pt"
+    if not needed.exists():
+        raise SystemExit("saved run 1 checkpoint is missing; completion not started")
+    return PARTIAL_BOX
+
+
+def jsonl_by_step(path: Path) -> dict[int, dict]:
+    rows: dict[int, dict] = {}
+    if not path.exists():
+        return rows
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        rows[int(row["step"])] = row
+    return rows
+
+
+def cell(value) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, float):
+        return f"{value:.4f}"
+    return str(value)
+
+
+def write_1000_table(box: Path, lease: dict) -> bool:
+    scores_path = box / "results" / "scores.json"
+    scores = json.loads(scores_path.read_text(encoding="utf-8")) if scores_path.exists() else {"runs": [], "unavailable": {}}
+    by_name = {row.get("name"): row for row in scores.get("runs") or []}
+    lines = [
+        "# Four matched 1,000-step runs",
+        "",
+        "Runs 1–3 finished on dseq `1795967273494` (1 CPU, $0.3475/hr, RTX 4090). That lease was already closed. Its run 4 copy stops at step 807, with a step-800 checkpoint. The run 4 row is a new 1,000-step training on dseq `"
+        + str(lease.get("dseq"))
+        + "` at the same batch 256, seed 42, 4.0 s crops, bf16, and learning rate 3e-4. The DataLoader returns waveforms, and the mel is computed once per batch on CUDA.",
+        "",
+        "| Run | Step 50 loss | Step 1000 loss | Finite through 1,000 | Off-diag cosine | Scramble gap | Silent norm | Mean slot cosine |",
+        "| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |",
+    ]
+    all_finite = True
+    for name in RUN_NAMES:
+        rows = jsonl_by_step(box / "results" / f"{name}.jsonl")
+        step50 = rows.get(49)
+        final = rows.get(999)
+        finite = (
+            len(rows) >= 1000
+            and step50 is not None
+            and final is not None
+            and all(int(row.get("finite", 0)) == 1 for row in rows.values())
+        )
+        all_finite = all_finite and finite
+        score = by_name.get(name) or {}
+        lines.append(
+            "| {name} | {s50} | {s1000} | {finite} | {off} | {gap} | {silent} | {slot} |".format(
+                name=name,
+                s50=cell(None if step50 is None else step50.get("loss")),
+                s1000=cell(None if final is None else final.get("loss")),
+                finite="yes" if finite else "no",
+                off=cell(score.get("offdiag_cosine")),
+                gap=cell(score.get("scramble_gap")),
+                silent=cell(score.get("silent_norm")),
+                slot=cell(score.get("mean_slot_cosine")),
+            )
+        )
+    unavailable = scores.get("unavailable") or {}
+    lines.extend(["", "These scores are not on the box:"])
+    for key, reason in unavailable.items():
+        lines.append(f"- {key}: {reason}")
+    lines.append("")
+    lines.append(f"Completion lease `{lease.get('dseq')}` at ${lease.get('hourly_usd')}/hr, cpu_milli {lease.get('cpu_milli')}.")
+    lines.append("")
+    TABLE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    TABLE_PATH.write_text("\n".join(lines), encoding="utf-8")
+    log(f"wrote {TABLE_PATH} finite={all_finite}")
+    return all_finite and scores_path.exists() and (box / "results" / "train_done.json").exists()
+
+
+def run_leased(
+    dest: Path,
+    hours: int,
+    deadline_s: int,
+    steps: int,
+    extra: dict[str, str],
+    preload: list[str] | None,
+    make_table: bool,
+) -> bool:
+    if dest not in EXTRA_LOGS:
+        EXTRA_LOGS.append(dest)
     pubkey = ensure_key()
-    lease = acquire(pubkey, 3)
+    lease = None
+    finished = False
     try:
+        lease = acquire(pubkey, hours)
         host, port = wait_ssh_endpoint(lease["dseq"], lease["provider"], lease["gseq"], lease["oseq"])
-        deadline = time.time() + (2 * 60 + 15) * 60
-        log(f"real lease {lease['dseq']} cpu_milli {lease['cpu_milli']} hourly {lease['hourly_usd']} deadline_in_s {int(deadline - time.time())}")
+        deadline = time.time() + deadline_s
+        log(f"lease {lease['dseq']} cpu_milli {lease['cpu_milli']} hourly {lease['hourly_usd']} steps {steps} deadline_in_s {int(deadline - time.time())}")
         ready = False
         for _ in range(30):
             if "READY" in ssh_text(host, port, "test -f /workspace/ssh-ready && echo READY", 20):
@@ -743,39 +886,105 @@ def run_real() -> None:
                 break
             time.sleep(10)
         if not ready:
-            raise RuntimeError("real ssh never became ready")
+            raise RuntimeError("ssh never became ready")
         gpu = ssh_text(host, port, "nvidia-smi --query-gpu=name --format=csv,noheader", 30)
         if "RTX 4090" not in gpu:
-            raise RuntimeError(f"real gpu is {gpu.strip()[:120]}")
+            raise RuntimeError(f"gpu is {gpu.strip()[:120]}")
         install_python(host, port)
         sync_code(host, port)
-        launch_trainer(host, port, lease["dseq"])
+        if preload:
+            push_files(host, port, PARTIAL_BOX, preload)
+        launch_trainer(host, port, lease["dseq"], steps, extra)
         last_copy = ""
         while time.time() < deadline:
-            copied = pull_tree(host, port, REAL_DIR)
-            beat = read_remote_heartbeat(REAL_DIR)
-            last_copy = append_heartbeat(REAL_DIR, lease["dseq"], beat, copied, last_copy)
-            done = (REAL_DIR / "box" / "results" / "scores.json").exists() and (REAL_DIR / "box" / "results" / "train_done.json").exists()
-            alive = "ALIVE" in ssh_text(host, port, "kill -0 $(cat /workspace/loopear/train.pid) && echo ALIVE || echo DEAD", 20)
-            log(f"real step {beat.get('step')} name {beat.get('name')} copy {copied} alive {alive}")
-            if done or not alive:
-                pull_tree(host, port, REAL_DIR)
-                append_heartbeat(REAL_DIR, lease["dseq"], read_remote_heartbeat(REAL_DIR), True, last_copy)
+            copied = pull_tree(host, port, dest)
+            beat = read_remote_heartbeat(dest)
+            last_copy = append_heartbeat(dest, lease["dseq"], beat, copied, last_copy)
+            done = (dest / "box" / "results" / "scores.json").exists() and (dest / "box" / "results" / "train_done.json").exists()
+            status = ssh_text(host, port, "kill -0 $(cat /workspace/loopear/train.pid) && echo ALIVE || echo DEAD", 20)
+            if "ALIVE" in status:
+                alive = "yes"
+            elif "DEAD" in status:
+                alive = "no"
+            else:
+                alive = "unknown"
+            log(f"step {beat.get('step')} name {beat.get('name')} copy {copied} alive {alive}")
+            if done or alive == "no":
+                pull_tree(host, port, dest)
+                append_heartbeat(dest, lease["dseq"], read_remote_heartbeat(dest), True, last_copy)
+                finished = done
                 break
             time.sleep(120)
         else:
             log("wall clock reached; copying before close")
-            pull_tree(host, port, REAL_DIR)
-            append_heartbeat(REAL_DIR, lease["dseq"], read_remote_heartbeat(REAL_DIR), True, last_copy)
+            pull_tree(host, port, dest)
+            append_heartbeat(dest, lease["dseq"], read_remote_heartbeat(dest), True, last_copy)
+        if make_table:
+            finished = write_1000_table(dest / "box", lease)
     finally:
-        close_deployment(lease["dseq"])
-        view_status, view = request("GET", f"/v1/deployments/{lease['dseq']}")
-        state = (view.get("data") or {}).get("deployment", {}).get("state") if isinstance(view, dict) else None
-        log(f"real readback {view_status} {state}")
-        (REAL_DIR / "lease.json").write_text(
-            json.dumps({"dseq": lease["dseq"], "hourly_usd": lease["hourly_usd"], "readback_state": state, "cpu_milli": lease["cpu_milli"]}, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        if lease:
+            close_deployment(lease["dseq"])
+            view_status, view = request("GET", f"/v1/deployments/{lease['dseq']}")
+            state = (view.get("data") or {}).get("deployment", {}).get("state") if isinstance(view, dict) else None
+            log(f"readback {view_status} {state}")
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "lease.json").write_text(
+                json.dumps(
+                    {
+                        "cpu_milli": lease["cpu_milli"],
+                        "dseq": lease["dseq"],
+                        "hourly_usd": lease["hourly_usd"],
+                        "readback_state": state,
+                        "steps": steps,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            if state != "closed":
+                finished = False
+    return finished
+
+
+def run_finish() -> bool:
+    smoke_path = SMOKE_DIR / "smoke.json"
+    if not smoke_path.exists() or not smoke_record_ok(json.loads(smoke_path.read_text(encoding="utf-8"))):
+        raise SystemExit("smoke file is not a pass; completion not started")
+    preserve_partial()
+    preload = [
+        "checkpoints/run1_ctrl_256_step1000.pt",
+        "checkpoints/run2_slot_warm_step1000.pt",
+        "checkpoints/run3_slot_bg_step1000.pt",
+        "results/run1_ctrl_256.jsonl",
+        "results/run2_slot_warm.jsonl",
+        "results/run3_slot_bg.jsonl",
+        "results/run1_ctrl_256_step50.json",
+        "results/run2_slot_warm_step50.json",
+        "results/run3_slot_bg_step50.json",
+        "results/run1_step50_ready.json",
+    ]
+    return run_leased(
+        STORE / "internal" / "akash-1000",
+        2,
+        90 * 60,
+        1000,
+        {"LOOPEAR_BATCH": "256", "LOOPEAR_COMPILE": "0", "LOOPEAR_LR": "0.0003", "LOOPEAR_WORKERS": "0"},
+        preload,
+        True,
+    )
+
+
+def run_compare() -> bool:
+    return run_leased(
+        STORE / "internal" / "akash-5000",
+        12,
+        11 * 60 * 60,
+        5000,
+        {"LOOPEAR_BATCH": "256", "LOOPEAR_COMPILE": "1", "LOOPEAR_LR": "0.0006"},
+        None,
+        False,
+    )
 
 
 def _close_active() -> None:
@@ -798,16 +1007,13 @@ def main() -> None:
     import atexit
     atexit.register(_close_active)
     os.chdir(REPO)
-    if "--real-only" in sys.argv:
-        run_real()
-        return
-    passed = run_smoke()
-    path = SMOKE_DIR / "smoke.json"
-    if not passed or not path.exists() or not smoke_record_ok(json.loads(path.read_text(encoding="utf-8"))):
-        log("smoke failed; real run not started")
+    finished = run_finish()
+    if not finished:
+        log("1000-step table is not a full finite pass; 5000-step lease not started")
         raise SystemExit(1)
-    log("smoke passed; starting the matched 1000-step run")
-    run_real()
+    log("1000-step runs are finite; starting the 5000-step comparison")
+    if not run_compare():
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

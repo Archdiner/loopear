@@ -217,14 +217,54 @@ def collate(rows: list[tuple[torch.Tensor, torch.Tensor]]) -> tuple[torch.Tensor
     return waves, valid
 
 
+def cpu_allowance() -> int:
+    path = Path("/sys/fs/cgroup/cpu.max")
+    try:
+        quota, period = path.read_text(encoding="utf-8").split()
+    except OSError:
+        return 1
+    if quota == "max":
+        return max(1, os.cpu_count() or 1)
+    return max(1, int(int(quota) / int(period)))
+
+
+def memory_allowance() -> int:
+    path = Path("/sys/fs/cgroup/memory.max")
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return 0
+    if text == "max":
+        return 0
+    return int(text)
+
+
+def resolve_workers() -> int:
+    if "LOOPEAR_WORKERS" in os.environ:
+        return max(0, int(os.environ["LOOPEAR_WORKERS"]))
+    cpus = cpu_allowance()
+    if cpus <= 1:
+        return 0
+    memory = memory_allowance()
+    if 0 < memory <= 8 * 1024**3:
+        return min(2, cpus - 1)
+    return min(3, cpus - 1)
+
+
 def make_loader(rows: list[dict[str, Any]], batch: int, steps: int, seed: int, workers: int) -> DataLoader:
+    worker_count = int(workers)
+    kwargs: dict[str, Any] = {}
+    if worker_count > 0:
+        torch.multiprocessing.set_sharing_strategy("file_system")
+        kwargs["prefetch_factor"] = 4
+        kwargs["persistent_workers"] = True
     return DataLoader(
         CropDataset(rows, AUDIO_ROOT, seed),
         batch_sampler=IndexBatchSampler(len(rows), batch, steps, seed),
-        num_workers=int(workers),
+        num_workers=worker_count,
         pin_memory=False,
-        persistent_workers=False,
         collate_fn=collate,
+        **kwargs,
     )
 
 
@@ -418,7 +458,9 @@ def train_run(
     if warm_state is not None:
         copy_attention_stem(model.encoder.stem, warm_state)
         model.reset_teacher()
-    opt = torch.optim.AdamW(model.student_parameters(), lr=LR, weight_decay=WEIGHT_DECAY, betas=(0.9, 0.999))
+    if os.environ.get("LOOPEAR_COMPILE") == "1" and use_mix:
+        model.encoder = torch.compile(model.encoder)
+    opt = torch.optim.AdamW(model.student_parameters(), lr=float(spec_mod.LR), weight_decay=WEIGHT_DECAY, betas=(0.9, 0.999))
     mix_gen = torch.Generator().manual_seed(SEED + 404)
     loader = make_loader(rows, batch, STEPS, SEED, workers)
     log_path = ROOT / "results" / f"{name}.jsonl"
@@ -771,7 +813,25 @@ def main() -> None:
     grid = apply_four_second_grid()
     if spec_mod.N_FRAMES != 400 or spec_mod.GRID_T != 100 or spec_mod.CROP_SAMPLES != 64000:
         raise SystemExit(f"4.0 s grid did not apply: {grid} spec {spec_mod.N_FRAMES}")
-    print(json.dumps({"grid": grid, "steps": STEPS, "workers": WORKERS, "save_every": SAVE_EVERY_STEPS}), flush=True)
+    spec_mod.LR = float(os.environ.get("LOOPEAR_LR", str(LR)))
+    workers = resolve_workers()
+    print(
+        json.dumps(
+            {
+                "compile_slots": os.environ.get("LOOPEAR_COMPILE") == "1",
+                "cpu_allowance": cpu_allowance(),
+                "dataloader": "waveform",
+                "grid": grid,
+                "lr": float(spec_mod.LR),
+                "mel": "cuda_once_per_batch",
+                "memory_allowance": memory_allowance(),
+                "save_every": SAVE_EVERY_STEPS,
+                "steps": STEPS,
+                "workers": workers,
+            }
+        ),
+        flush=True,
+    )
     rows = load_rows()
     missing = [int(row["freesound_id"]) for row in rows if not audio_path(AUDIO_ROOT, row).exists()]
     if missing:
@@ -780,16 +840,39 @@ def main() -> None:
     mean = torch.tensor(frontend["mean"], dtype=torch.float32, device="cuda")
     std = torch.tensor(frontend["std"], dtype=torch.float32, device="cuda")
     mel_bank = build_mel().cuda().eval()
-    batch = choose_batch(mel_bank, mean, std)
-    print(json.dumps({"chosen_batch": batch, "steps": STEPS}), flush=True)
-    write_json(ROOT / "results" / "plan.json", {"batch": batch, "save_every": SAVE_EVERY_STEPS, "steps": STEPS})
+    if "LOOPEAR_BATCH" in os.environ:
+        batch = int(os.environ["LOOPEAR_BATCH"])
+    else:
+        batch = choose_batch(mel_bank, mean, std)
+    print(json.dumps({"chosen_batch": batch, "steps": STEPS, "workers": workers}), flush=True)
+    write_json(
+        ROOT / "results" / "plan.json",
+        {
+            "batch": batch,
+            "compile_slots": os.environ.get("LOOPEAR_COMPILE") == "1",
+            "dataloader": "waveform",
+            "lr": float(spec_mod.LR),
+            "mel": "cuda_once_per_batch",
+            "save_every": SAVE_EVERY_STEPS,
+            "steps": STEPS,
+            "workers": workers,
+        },
+    )
     warm_path = ROOT / "checkpoints" / f"run1_ctrl_256_step{STEPS}.pt"
-    if not warm_path.exists():
+
+    def already(name: str) -> bool:
+        path = ROOT / "checkpoints" / f"{name}_step{STEPS}.pt"
+        if path.exists():
+            print(json.dumps({"skip": name, "checkpoint": path.name}), flush=True)
+            return True
+        return False
+
+    if not already("run1_ctrl_256"):
         train_run(
             "run1_ctrl_256",
             rows,
             batch,
-            WORKERS,
+            workers,
             mel_bank,
             mean,
             std,
@@ -801,49 +884,59 @@ def main() -> None:
     if not warm_path.exists():
         raise SystemExit("run1 did not write the shared step checkpoint")
     warm_state = torch.load(warm_path, map_location="cpu", weights_only=True)["encoder"]
-    train_run(
-        "run2_slot_warm",
-        rows,
-        batch,
-        WORKERS,
-        mel_bank,
-        mean,
-        std,
-        slot_builder,
-        slot_step_loss,
-        True,
-        warm_state,
-    )
-    train_run(
-        "run3_slot_bg",
-        rows,
-        batch,
-        WORKERS,
-        mel_bank,
-        mean,
-        std,
-        background_builder,
-        slot_step_loss,
-        True,
-        warm_state,
-    )
-    train_run(
-        "run4_convglu_slot",
-        rows,
-        batch,
-        WORKERS,
-        mel_bank,
-        mean,
-        std,
-        convglu_builder,
-        slot_step_loss,
-        True,
-        None,
-    )
+    if not already("run2_slot_warm"):
+        train_run(
+            "run2_slot_warm",
+            rows,
+            batch,
+            workers,
+            mel_bank,
+            mean,
+            std,
+            slot_builder,
+            slot_step_loss,
+            True,
+            warm_state,
+        )
+    if not already("run3_slot_bg"):
+        train_run(
+            "run3_slot_bg",
+            rows,
+            batch,
+            workers,
+            mel_bank,
+            mean,
+            std,
+            background_builder,
+            slot_step_loss,
+            True,
+            warm_state,
+        )
+    if not already("run4_convglu_slot"):
+        train_run(
+            "run4_convglu_slot",
+            rows,
+            batch,
+            workers,
+            mel_bank,
+            mean,
+            std,
+            convglu_builder,
+            slot_step_loss,
+            True,
+            None,
+        )
     eval_saved(rows, mel_bank, mean, std)
     write_json(
         ROOT / "results" / "train_done.json",
-        {"batch": batch, "finished_at": datetime.now(timezone.utc).isoformat(), "steps": STEPS},
+        {
+            "batch": batch,
+            "compile_slots": os.environ.get("LOOPEAR_COMPILE") == "1",
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "lr": float(spec_mod.LR),
+            "steps": STEPS,
+            "workers": workers,
+        },
     )
 
 
