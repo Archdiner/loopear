@@ -49,6 +49,7 @@ SMOKE_CHECKS = (
 )
 
 ACTIVE: dict[str, str] = {}
+TRAINING = False
 EXTRA_LOGS: list[Path] = []
 RUN_NAMES = ("run1_ctrl_256", "run2_slot_warm", "run3_slot_bg", "run4_convglu_slot")
 TABLE_PATH = STORE / "docs" / "akash-1000-table.md"
@@ -629,9 +630,12 @@ def append_heartbeat(dest: Path, dseq: str, beat: dict, copied: bool, last_copy:
         "step": beat.get("step"),
         "utc": now,
     }
-    dest.mkdir(parents=True, exist_ok=True)
-    with (dest / "heartbeat.jsonl").open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(row, sort_keys=True) + "\n")
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        with (dest / "heartbeat.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError as exc:
+        log(f"heartbeat write failed errno {getattr(exc, 'errno', None)}")
     return last_copy
 
 
@@ -788,13 +792,22 @@ def push_files(host: str, port: int, source: Path, names: list[str]) -> None:
 
 
 def store_copy_file(source: Path, dest: Path) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with source.open("rb") as inp, dest.open("wb") as out:
-        while True:
-            chunk = inp.read(1024 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
+    last: OSError | None = None
+    for attempt in range(8):
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with source.open("rb") as inp, dest.open("wb") as out:
+                while True:
+                    chunk = inp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            return
+        except OSError as exc:
+            last = exc
+            time.sleep(min(2 ** attempt, 16))
+    if last is not None:
+        raise last
 
 
 def store_copy_tree(source: Path, dest: Path) -> None:
@@ -902,10 +915,16 @@ def remote_names(host: str, port: int, directory: str) -> list[str]:
 def pull_named(host: str, port: int, directory: str, name: str, dest: Path) -> bool:
     if not name or "/" in name or name.startswith("."):
         return False
-    if dest.exists() and dest.stat().st_size > 0 and name.endswith(".pt"):
-        return True
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    partial = dest.with_name(dest.name + ".partial")
+    try:
+        if dest.exists() and dest.stat().st_size > 1_000_000 and name.endswith(".pt"):
+            return True
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log(f"store prepare failed {name} errno {getattr(exc, 'errno', None)}")
+        return False
+    scratch = STATE / "pulls"
+    scratch.mkdir(parents=True, exist_ok=True)
+    partial = scratch / f"{name}.partial"
     try:
         with partial.open("wb") as handle:
             result = subprocess.run(
@@ -921,7 +940,7 @@ def pull_named(host: str, port: int, directory: str, name: str, dest: Path) -> b
     if result.returncode != 0 or not partial.exists() or partial.stat().st_size == 0:
         partial.unlink(missing_ok=True)
         return False
-    staging = dest.parent / f".unpack-{name}"
+    staging = scratch / f"unpack-{name}"
     if staging.exists():
         shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True)
@@ -931,7 +950,13 @@ def pull_named(host: str, port: int, directory: str, name: str, dest: Path) -> b
         shutil.rmtree(staging, ignore_errors=True)
         partial.unlink(missing_ok=True)
         return False
-    store_copy_file(got, dest)
+    try:
+        store_copy_file(got, dest)
+    except OSError as exc:
+        log(f"store copy failed {name} errno {getattr(exc, 'errno', None)}")
+        shutil.rmtree(staging, ignore_errors=True)
+        partial.unlink(missing_ok=True)
+        return False
     shutil.rmtree(staging, ignore_errors=True)
     partial.unlink(missing_ok=True)
     log(f"stored {dest.name} {dest.stat().st_size}")
@@ -959,16 +984,29 @@ def stable_checkpoints(host: str, port: int) -> list[str]:
     return ready
 
 
+def wanted_result(name: str) -> bool:
+    if name in {"heartbeat.json", "heartbeat.jsonl", "plan.json", "train_done.json"}:
+        return True
+    return name.startswith("run") and (name.endswith(".jsonl") or name.endswith(".json"))
+
+
 def pull_scale_progress(host: str, port: int) -> int:
     fresh = 0
     for name in stable_checkpoints(host, port):
         dest = SCALE_CHECKPOINTS / name
-        if dest.exists() and dest.stat().st_size > 1_000_000:
-            continue
+        try:
+            if dest.exists() and dest.stat().st_size > 1_000_000:
+                continue
+        except OSError:
+            pass
         if pull_named(host, port, "/workspace/loopear/checkpoints", name, dest):
             fresh += 1
-    for name in remote_names(host, port, "/workspace/loopear/results"):
-        if not (name.endswith(".jsonl") or name.endswith(".json")):
+    try:
+        names = remote_names(host, port, "/workspace/loopear/results")
+    except OSError:
+        names = []
+    for name in names:
+        if not wanted_result(name):
             continue
         pull_named(host, port, "/workspace/loopear/results", name, SCALE_DIR / "results" / name)
     pull_named(host, port, "/workspace/loopear", "run.log", SCALE_DIR / "run.log")
@@ -976,7 +1014,31 @@ def pull_scale_progress(host: str, port: int) -> int:
 
 
 def finals_ready() -> bool:
-    return all((SCALE_CHECKPOINTS / name).exists() and (SCALE_CHECKPOINTS / name).stat().st_size > 1_000_000 for name in FINAL_CHECKPOINTS)
+    try:
+        return all((SCALE_CHECKPOINTS / name).exists() and (SCALE_CHECKPOINTS / name).stat().st_size > 1_000_000 for name in FINAL_CHECKPOINTS)
+    except OSError:
+        return False
+
+
+def step50_nonfinite() -> str:
+    for name in RUN_NAMES:
+        path = SCALE_DIR / "results" / f"{name}_step50.json"
+        try:
+            if not path.exists():
+                continue
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if row.get("finite") is False:
+            return name
+    log_path = SCALE_DIR / "run.log"
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    if '"reason": "step 50 is non-finite"' in text:
+        return "run.log"
+    return ""
 
 
 def run_leased(
@@ -988,12 +1050,14 @@ def run_leased(
     preload: list[str] | None,
     make_table: bool,
     watch_checkpoints: bool = False,
+    preload_root: Path | None = None,
 ) -> bool:
     if dest not in EXTRA_LOGS:
         EXTRA_LOGS.append(dest)
     pubkey = ensure_key()
     lease = None
     finished = False
+    should_close = False
     try:
         lease = acquire(pubkey, hours)
         host, port = wait_ssh_endpoint(lease["dseq"], lease["provider"], lease["gseq"], lease["oseq"])
@@ -1013,25 +1077,39 @@ def run_leased(
         install_python(host, port)
         sync_code(host, port)
         if preload:
-            push_files(host, port, PARTIAL_BOX, preload)
+            push_files(host, port, preload_root or PARTIAL_BOX, preload)
         launch_trainer(host, port, lease["dseq"], steps, extra)
+        global TRAINING
+        TRAINING = True
         last_copy = ""
-        while time.time() < deadline:
-            if watch_checkpoints:
-                fresh = pull_scale_progress(host, port)
-                beat = {}
-                heart = SCALE_DIR / "results" / "heartbeat.json"
-                if heart.exists():
-                    try:
-                        beat = json.loads(heart.read_text(encoding="utf-8"))
-                    except json.JSONDecodeError:
-                        beat = {}
-                copied = fresh >= 0
-                done = finals_ready()
-            else:
-                copied = pull_tree(host, port, dest)
-                beat = read_remote_heartbeat(dest)
-                done = (dest / "box" / "results" / "scores.json").exists() and (dest / "box" / "results" / "train_done.json").exists()
+        while True:
+            if not watch_checkpoints and time.time() >= deadline:
+                log("wall clock reached; copying before close")
+                pull_tree(host, port, dest)
+                append_heartbeat(dest, lease["dseq"], read_remote_heartbeat(dest), True, last_copy)
+                should_close = True
+                break
+            beat = {}
+            copied = False
+            try:
+                if watch_checkpoints:
+                    fresh = pull_scale_progress(host, port)
+                    heart = SCALE_DIR / "results" / "heartbeat.json"
+                    if heart.exists():
+                        try:
+                            beat = json.loads(heart.read_text(encoding="utf-8"))
+                        except json.JSONDecodeError:
+                            beat = {}
+                    copied = fresh >= 0
+                    done = finals_ready()
+                else:
+                    copied = pull_tree(host, port, dest)
+                    beat = read_remote_heartbeat(dest)
+                    done = (dest / "box" / "results" / "scores.json").exists() and (dest / "box" / "results" / "train_done.json").exists()
+            except OSError as exc:
+                log(f"copy failed errno {getattr(exc, 'errno', None)}; lease stays up")
+                time.sleep(10)
+                continue
             last_copy = append_heartbeat(dest, lease["dseq"], beat, copied, last_copy)
             status = ssh_text(
                 host,
@@ -1045,50 +1123,69 @@ def run_leased(
                 alive = "no"
             else:
                 alive = "unknown"
-            log(f"step {beat.get('step')} name {beat.get('name')} copy {copied} alive {alive} finals {finals_ready() if watch_checkpoints else ''}")
-            if done or alive == "no":
-                if watch_checkpoints:
-                    pull_scale_progress(host, port)
-                    finished = finals_ready()
-                else:
-                    pull_tree(host, port, dest)
-                    append_heartbeat(dest, lease["dseq"], read_remote_heartbeat(dest), True, last_copy)
-                    finished = done
-                break
-            time.sleep(20 if watch_checkpoints else 120)
-        else:
-            log("wall clock reached; copying before close")
+            failed = step50_nonfinite() if watch_checkpoints else ""
+            log(f"step {beat.get('step')} name {beat.get('name')} copy {copied} alive {alive} finals {finals_ready() if watch_checkpoints else ''} step50 {failed}")
             if watch_checkpoints:
-                pull_scale_progress(host, port)
-                finished = finals_ready()
-            else:
+                if done:
+                    try:
+                        pull_scale_progress(host, port)
+                    except OSError as exc:
+                        log(f"copy failed errno {getattr(exc, 'errno', None)}; lease stays up")
+                        time.sleep(10)
+                        continue
+                    finished = finals_ready()
+                    if finished:
+                        should_close = True
+                        break
+                elif failed:
+                    try:
+                        pull_scale_progress(host, port)
+                    except OSError as exc:
+                        log(f"copy failed errno {getattr(exc, 'errno', None)}; closing after step 50")
+                    should_close = True
+                    log(f"step 50 is non-finite for {failed}; closing the lease")
+                    break
+                elif alive == "no":
+                    log("trainer is not running; lease stays up")
+                time.sleep(20)
+                continue
+            if done or alive == "no":
                 pull_tree(host, port, dest)
                 append_heartbeat(dest, lease["dseq"], read_remote_heartbeat(dest), True, last_copy)
+                finished = done
+                should_close = True
+                break
+            time.sleep(120)
         if make_table:
             finished = write_1000_table(dest / "box", lease)
     finally:
-        if lease:
+        if lease and (should_close or not TRAINING):
             close_deployment(lease["dseq"])
             view_status, view = request("GET", f"/v1/deployments/{lease['dseq']}")
             state = (view.get("data") or {}).get("deployment", {}).get("state") if isinstance(view, dict) else None
             log(f"readback {view_status} {state}")
-            dest.mkdir(parents=True, exist_ok=True)
-            (dest / "lease.json").write_text(
-                json.dumps(
-                    {
-                        "cpu_milli": lease["cpu_milli"],
-                        "dseq": lease["dseq"],
-                        "hourly_usd": lease["hourly_usd"],
-                        "readback_state": state,
-                        "steps": steps,
-                    },
-                    indent=2,
+            try:
+                dest.mkdir(parents=True, exist_ok=True)
+                (dest / "lease.json").write_text(
+                    json.dumps(
+                        {
+                            "cpu_milli": lease["cpu_milli"],
+                            "dseq": lease["dseq"],
+                            "hourly_usd": lease["hourly_usd"],
+                            "readback_state": state,
+                            "steps": steps,
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
                 )
-                + "\n",
-                encoding="utf-8",
-            )
+            except OSError as exc:
+                log(f"lease record failed errno {getattr(exc, 'errno', None)}")
             if state != "closed":
                 finished = False
+        elif lease:
+            log(f"leaving dseq {lease['dseq']} open")
     return finished
 
 
@@ -1130,15 +1227,25 @@ def run_scale() -> bool:
             "LOOPEAR_BATCH": "256",
             "LOOPEAR_COMPILE": "1",
             "LOOPEAR_LR": "0.0006",
+            "LOOPEAR_RESUME_NAME": "run1_ctrl_256",
+            "LOOPEAR_RESUME_STEP": "3400",
             "LOOPEAR_SKIP_BOX_EVAL": "1",
         },
-        None,
+        [
+            "checkpoints/run1_ctrl_256_step3400.pt",
+            "results/run1_ctrl_256.jsonl",
+            "results/run1_ctrl_256_step50.json",
+        ],
         False,
         True,
+        SCALE_DIR,
     )
 
 
 def _close_active() -> None:
+    if TRAINING:
+        log("guard exit during training; leaving the lease up")
+        return
     for dseq in list(ACTIVE):
         try:
             close_deployment(dseq)

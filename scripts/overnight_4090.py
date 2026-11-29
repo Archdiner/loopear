@@ -189,26 +189,32 @@ class CropDataset(Dataset):
 
 
 class IndexBatchSampler:
-    def __init__(self, n_items: int, batch: int, steps: int, seed: int) -> None:
+    def __init__(self, n_items: int, batch: int, steps: int, seed: int, skip: int = 0) -> None:
         if n_items < batch:
             raise ValueError(f"dataset {n_items} is smaller than batch {batch}")
+        if int(skip) < 0 or int(skip) > int(steps):
+            raise ValueError(f"skip {skip} is outside 0..{steps}")
         self.n_items = int(n_items)
         self.batch = int(batch)
         self.steps = int(steps)
+        self.skip = int(skip)
         self.generator = torch.Generator().manual_seed(int(seed))
 
     def __iter__(self):
         order: list[int] = []
         cursor = 0
-        for _ in range(self.steps):
+        for index in range(self.steps):
             if cursor + self.batch > len(order):
                 order = torch.randperm(self.n_items, generator=self.generator).tolist()
                 cursor = 0
-            yield order[cursor : cursor + self.batch]
+            chosen = order[cursor : cursor + self.batch]
             cursor += self.batch
+            if index < self.skip:
+                continue
+            yield chosen
 
     def __len__(self) -> int:
-        return self.steps
+        return self.steps - self.skip
 
 
 def collate(rows: list[tuple[torch.Tensor, torch.Tensor]]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -251,7 +257,7 @@ def resolve_workers() -> int:
     return min(3, cpus - 1)
 
 
-def make_loader(rows: list[dict[str, Any]], batch: int, steps: int, seed: int, workers: int) -> DataLoader:
+def make_loader(rows: list[dict[str, Any]], batch: int, steps: int, seed: int, workers: int, skip: int = 0) -> DataLoader:
     worker_count = int(workers)
     kwargs: dict[str, Any] = {}
     if worker_count > 0:
@@ -260,7 +266,7 @@ def make_loader(rows: list[dict[str, Any]], batch: int, steps: int, seed: int, w
         kwargs["persistent_workers"] = True
     return DataLoader(
         CropDataset(rows, AUDIO_ROOT, seed),
-        batch_sampler=IndexBatchSampler(len(rows), batch, steps, seed),
+        batch_sampler=IndexBatchSampler(len(rows), batch, steps, seed, skip),
         num_workers=worker_count,
         pin_memory=False,
         collate_fn=collate,
@@ -440,6 +446,53 @@ def copy_attention_stem(stem: nn.Module, state: dict[str, torch.Tensor]) -> None
         block.load_state_dict(sub)
 
 
+def resume_step_for(name: str) -> int:
+    if os.environ.get("LOOPEAR_RESUME_NAME") != name:
+        return 0
+    return int(os.environ.get("LOOPEAR_RESUME_STEP", "0") or "0")
+
+
+def load_resume_encoder(model: nn.Module, name: str, step: int) -> None:
+    path = ROOT / "checkpoints" / f"{name}_step{step}.pt"
+    if not path.exists():
+        raise SystemExit(f"missing resume checkpoint {path.name}")
+    blob = torch.load(path, map_location="cpu", weights_only=False)
+    if int(blob.get("step", -1)) != int(step) or blob.get("name") != name:
+        raise SystemExit(f"resume checkpoint is {blob.get('name')} step {blob.get('step')}")
+    model.encoder.load_state_dict(blob["encoder"])
+    model.reset_teacher()
+    print(
+        json.dumps(
+            {
+                "resume": name,
+                "step": int(step),
+                "encoder": True,
+                "optimizer": "fresh",
+                "teacher": "copied from the loaded encoder",
+                "predictor": "fresh",
+                "crops": "new draws from seed 42",
+            }
+        ),
+        flush=True,
+    )
+
+
+def trim_log(path: Path, resume_step: int) -> None:
+    if resume_step <= 0 or not path.exists():
+        return
+    kept: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if int(row.get("step", -1)) < int(resume_step):
+            kept.append(line)
+    path.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
+
+
 def train_run(
     name: str,
     rows: list[dict[str, Any]],
@@ -458,19 +511,25 @@ def train_run(
     if warm_state is not None:
         copy_attention_stem(model.encoder.stem, warm_state)
         model.reset_teacher()
+    resume_step = resume_step_for(name)
+    if resume_step:
+        load_resume_encoder(model, name, resume_step)
     if os.environ.get("LOOPEAR_COMPILE") == "1" and use_mix:
         model.encoder = torch.compile(model.encoder)
     opt = torch.optim.AdamW(model.student_parameters(), lr=float(spec_mod.LR), weight_decay=WEIGHT_DECAY, betas=(0.9, 0.999))
     mix_gen = torch.Generator().manual_seed(SEED + 404)
-    loader = make_loader(rows, batch, STEPS, SEED, workers)
+    loader = make_loader(rows, batch, STEPS, SEED, workers, resume_step)
     log_path = ROOT / "results" / f"{name}.jsonl"
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    if resume_step:
+        trim_log(log_path, resume_step)
     step50: dict[str, Any] | None = None
     aborted = False
     wall0 = time.perf_counter()
-    completed = 0
-    with log_path.open("w", encoding="utf-8") as handle:
-        for step, (waves, frame_valid) in enumerate(loader):
+    completed = resume_step
+    with log_path.open("a" if resume_step else "w", encoding="utf-8") as handle:
+        for offset, (waves, frame_valid) in enumerate(loader):
+            step = resume_step + offset
             waves = waves.cuda()
             frame_valid = frame_valid.cuda()
             mel = mels_from_waves(waves, frame_valid, mel_bank, mean, std)
@@ -860,6 +919,8 @@ def main() -> None:
             "dataloader": "waveform",
             "lr": float(spec_mod.LR),
             "mel": "cuda_once_per_batch",
+            "resume_name": os.environ.get("LOOPEAR_RESUME_NAME", ""),
+            "resume_step": int(os.environ.get("LOOPEAR_RESUME_STEP", "0") or "0"),
             "save_every": SAVE_EVERY_STEPS,
             "steps": STEPS,
             "workers": workers,
@@ -875,7 +936,7 @@ def main() -> None:
         return False
 
     if not already("run1_ctrl_256"):
-        train_run(
+        if train_run(
             "run1_ctrl_256",
             rows,
             batch,
@@ -887,12 +948,13 @@ def main() -> None:
             causal_step_loss,
             False,
             None,
-        )
+        )["aborted"]:
+            return
     if not warm_path.exists():
         raise SystemExit("run1 did not write the shared step checkpoint")
     warm_state = torch.load(warm_path, map_location="cpu", weights_only=True)["encoder"]
     if not already("run2_slot_warm"):
-        train_run(
+        if train_run(
             "run2_slot_warm",
             rows,
             batch,
@@ -904,9 +966,10 @@ def main() -> None:
             slot_step_loss,
             True,
             warm_state,
-        )
+        )["aborted"]:
+            return
     if not already("run3_slot_bg"):
-        train_run(
+        if train_run(
             "run3_slot_bg",
             rows,
             batch,
@@ -918,9 +981,10 @@ def main() -> None:
             slot_step_loss,
             True,
             warm_state,
-        )
+        )["aborted"]:
+            return
     if not already("run4_convglu_slot"):
-        train_run(
+        if train_run(
             "run4_convglu_slot",
             rows,
             batch,
@@ -932,7 +996,8 @@ def main() -> None:
             slot_step_loss,
             True,
             None,
-        )
+        )["aborted"]:
+            return
     if os.environ.get("LOOPEAR_SKIP_BOX_EVAL") == "1":
         write_json(
             ROOT / "results" / "train_done.json",
