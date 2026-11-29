@@ -233,7 +233,10 @@ def _loss_at(name: str, step: int) -> float | None:
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
-        row = json.loads(line)
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
         if int(row.get("step", -1)) == target and int(row.get("finite", 0)) == 1:
             found = float(row["loss"])
     return found
