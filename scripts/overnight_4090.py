@@ -649,7 +649,7 @@ def eval_one(
             valid_time = time_valid_from_frames(frame_valid)
             sim = torch.einsum("btd,bsd->bts", pooled, pooled)
             eye = torch.eye(int(pooled.shape[1]), device=pooled.device, dtype=torch.bool)
-            mask = valid_time[:, :, None] & valid_time[:, None, :] & ~eye.view(1, -1, -1)
+            mask = valid_time[:, :, None] & valid_time[:, None, :] & ~eye.view(1, eye.shape[0], eye.shape[1])
             if bool(mask.any()):
                 cos_sum += float(sim[mask].sum())
                 cos_n += int(mask.sum())
@@ -840,6 +840,13 @@ def main() -> None:
     mean = torch.tensor(frontend["mean"], dtype=torch.float32, device="cuda")
     std = torch.tensor(frontend["std"], dtype=torch.float32, device="cuda")
     mel_bank = build_mel().cuda().eval()
+    if os.environ.get("LOOPEAR_EVAL_ONLY") == "1":
+        eval_saved(rows, mel_bank, mean, std)
+        write_json(
+            ROOT / "results" / "train_done.json",
+            {"eval_only": True, "finished_at": datetime.now(timezone.utc).isoformat(), "steps": STEPS},
+        )
+        return
     if "LOOPEAR_BATCH" in os.environ:
         batch = int(os.environ["LOOPEAR_BATCH"])
     else:
