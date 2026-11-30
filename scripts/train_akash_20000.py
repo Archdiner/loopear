@@ -1,6 +1,7 @@
 import gc
 import importlib.util
 import json
+import math
 import os
 import random
 import sys
@@ -381,9 +382,14 @@ def train_run(name: str, rows, mel_bank, mean, std, build, loss_fn, use_mix: boo
                 scaler.scale(out["loss"]).backward()
                 scaler.unscale_(opt)
                 grad_norm = float(torch.nn.utils.clip_grad_norm_(model.student_parameters(), GRAD_CLIP))
-                scaler.step(opt)
-                scaler.update()
-                model.ema_update(momentum)
+                if math.isfinite(grad_norm):
+                    scaler.step(opt)
+                    scaler.update()
+                    model.ema_update(momentum)
+                else:
+                    opt.zero_grad(set_to_none=True)
+                    scaler.update()
+                    finite = False
             else:
                 opt.zero_grad(set_to_none=True)
                 scaler.update()
