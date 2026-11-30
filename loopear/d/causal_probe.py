@@ -16,6 +16,14 @@ from loopear.d.fsd import MelCache
 from loopear.d.spec import GRID_T
 
 
+def _prefers_first(early: torch.Tensor, late: torch.Tensor, proto_first: torch.Tensor, proto_second: torch.Tensor):
+    early_score = torch.dot(early, proto_first) - torch.dot(early, proto_second)
+    late_score = torch.dot(late, proto_first) - torch.dot(late, proto_second)
+    if float(early_score) == float(late_score):
+        return None
+    return bool(float(early_score) > float(late_score))
+
+
 def _event_module():
     path = Path(__file__).resolve().parents[2] / "scripts" / "eval_loopear_event_order.py"
     spec = importlib.util.spec_from_file_location("loopear_event_order_eval", path)

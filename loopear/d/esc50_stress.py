@@ -8,7 +8,7 @@ import torch
 import torchaudio
 
 from loopear.d.causal import CausalLoopEarDEncoder, l2_normalize, teacher_target, visible_from_frames
-from loopear.d.causal_probe import _event_module
+from loopear.d.causal_probe import _prefers_first
 from loopear.d.frontend import normalize_logmel, waveform_logmel
 from loopear.d.spec import CROP_SAMPLES, GRID_T, HOP_SAMPLES, N_FRAMES, PATCH_FRAMES, SR, WIN_SAMPLES
 
@@ -302,7 +302,7 @@ def score_esc50_ood(
     encoder.eval()
     plan = plan_stress_clips(seed)
     assigned, held = assign_sources(plan, examples)
-    prefers = _event_module()._prefers_first
+    prefers = _prefers_first
     prototypes = {}
     for name in BACKGROUND_CLASSES:
         prototypes[name] = _class_prototype(encoder, held[name], "background", mel_bank, mean, std)
