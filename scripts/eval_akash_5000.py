@@ -364,7 +364,8 @@ def write_table(rows: list[dict[str, Any]], lease: dict[str, Any]) -> None:
         "Perception probes use the committed 2.0 s protocol. Scramble gap, within-crop rank, and slot cosine use 32 random 4.0 s training crops. "
         "Overlap is the number of active STARSS classes in a frame, scored with the mean readout. "
         "Readouts are STARSS frame AP after mean, max, or concatenated pooling. "
-        "Concatenated pooling is projected to 96 dimensions with the fixed seed-42 matrix before the probe.",
+        "Concatenated pooling is projected to 96 dimensions with the fixed seed-42 matrix before the probe. "
+        "ESC-50 is the polyphonic stress accuracy, a background-plus-transient choice with chance 0.5.",
         "",
         "| " + " | ".join(headers) + " |",
         "| " + " | ".join("---" for _ in headers) + " |",
