@@ -28,7 +28,7 @@ FINALS = (
     "run3_convglu_step20000.pt",
 )
 RUNS = ("run1_attn", "run2_slot", "run3_convglu")
-HOURS = 72
+HOURS = 48
 
 
 def log(message: str) -> None:
@@ -41,10 +41,11 @@ def active_dseqs() -> list[str]:
     found: list[str] = []
     if not isinstance(view, dict):
         return found
-    data = view.get("data") or []
-    if not isinstance(data, list):
+    data = view.get("data") or {}
+    rows = data.get("deployments") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
         return found
-    for row in data:
+    for row in rows:
         if not isinstance(row, dict):
             continue
         dep = row.get("deployment") if isinstance(row.get("deployment"), dict) else row
