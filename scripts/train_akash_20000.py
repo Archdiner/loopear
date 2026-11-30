@@ -44,12 +44,36 @@ _BOX = _overnight()
 STEPS = 20000
 SAVE_EVERY_STEPS = 100
 BATCH = 256
+HUGE_GRAD_NORM = 1.0e8
 RUNS = (
     ("run1_attn", "attention", _BOX.attention_builder, causal_step_loss, False),
-    ("run2_slot", "slot", _BOX.slot_builder, slot_step_loss, True),
     ("run3_convglu", "convglu", _BOX.convglu_builder, slot_step_loss, True),
 )
 RNG_FIELDS = ("torch", "cuda", "numpy", "python", "mix", "crop", "crop_draw")
+
+
+def update_allowed(grad_norm: float) -> bool:
+    return math.isfinite(grad_norm) and float(grad_norm) <= HUGE_GRAD_NORM
+
+
+def preclip_grad_norm(parameters) -> float:
+    total = None
+    for param in parameters:
+        grad = param.grad
+        if grad is None:
+            continue
+        value = grad.detach().float().square().sum()
+        total = value if total is None else total + value
+    if total is None:
+        return 0.0
+    return float(torch.sqrt(total))
+
+
+def weights_are_finite(model: nn.Module) -> bool:
+    for param in model.parameters():
+        if not torch.isfinite(param).all():
+            return False
+    return True
 
 
 def checkpoint_is_full(blob: dict[str, Any]) -> bool:
@@ -381,8 +405,9 @@ def train_run(name: str, rows, mel_bank, mean, std, build, loss_fn, use_mix: boo
                 opt.zero_grad(set_to_none=True)
                 scaler.scale(out["loss"]).backward()
                 scaler.unscale_(opt)
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.student_parameters(), GRAD_CLIP))
-                if math.isfinite(grad_norm):
+                grad_norm = preclip_grad_norm(model.student_parameters())
+                if update_allowed(grad_norm):
+                    torch.nn.utils.clip_grad_norm_(model.student_parameters(), GRAD_CLIP)
                     scaler.step(opt)
                     scaler.update()
                     model.ema_update(momentum)
@@ -409,11 +434,11 @@ def train_run(name: str, rows, mel_bank, mean, std, build, loss_fn, use_mix: boo
             if finished == 50:
                 step50 = {"batch": BATCH, "finite": bool(finite), "loss": row.get("loss"), "name": name, "step": 50}
                 _BOX.write_json(ROOT / "results" / f"{name}_step50.json", step50)
-                if not finite:
-                    aborted = True
-                    print(json.dumps({"abort": name, "reason": "step 50 is non-finite"}), flush=True)
-                    break
-            if finite and (finished == STEPS or finished % SAVE_EVERY_STEPS == 0):
+            save_final = False
+            if finished == STEPS:
+                save_final = weights_are_finite(model)
+            save_periodic = finite and finished % SAVE_EVERY_STEPS == 0 and finished != STEPS
+            if save_final or save_periodic:
                 payload = capture_checkpoint(model, opt, scaler, mix_gen, loader.dataset, finished, name, BATCH)
                 _BOX.save_torch(ROOT / "checkpoints" / f"{name}_step{finished}.pt", payload)
                 print(json.dumps({"checkpoint": finished, "full_state": True, "name": name}), flush=True)
@@ -464,6 +489,10 @@ def main() -> None:
         {
             "batch": BATCH,
             "background_slot": False,
+            "dropped_run": "run2_slot",
+            "dropped_reason": "repeated non-finite loss",
+            "grad_clip": GRAD_CLIP,
+            "huge_grad_norm": HUGE_GRAD_NORM,
             "load_threads": 4,
             "lr": float(spec_mod.LR),
             "runs": [name for name, *_rest in RUNS],
@@ -472,6 +501,7 @@ def main() -> None:
             "workers": 0,
         },
     )
+    print(json.dumps({"drop": "run2_slot", "reason": "repeated non-finite loss"}), flush=True)
     for name, _kind, build, loss_fn, use_mix in RUNS:
         if train_run(name, rows, mel_bank, mean, std, build, loss_fn, use_mix)["aborted"]:
             return

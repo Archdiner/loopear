@@ -22,12 +22,8 @@ guard = _load_guard()
 STORE = Path("/cursor/stores/bc-01a213ed-7a8a-7981-b509-7012340964c4/internal/akash-20000")
 CHECKPOINTS = STORE / "checkpoints"
 SMOKE = STORE / "smoke"
-FINALS = (
-    "run1_attn_step20000.pt",
-    "run2_slot_step20000.pt",
-    "run3_convglu_step20000.pt",
-)
-RUNS = ("run1_attn", "run2_slot", "run3_convglu")
+FINALS = ("run3_convglu_step20000.pt",)
+RUNS = ("run3_convglu",)
 HOURS = 48
 
 
@@ -253,7 +249,7 @@ def step50_failed(host: str, port: int) -> str:
         "from pathlib import Path\n"
         "root = Path('/workspace/loopear/results')\n"
         "bad = []\n"
-        "for name in ('run1_attn', 'run2_slot', 'run3_convglu'):\n"
+        "for name in ('run3_convglu',):\n"
         "    path = root / f'{name}_step50.json'\n"
         "    if not path.exists():\n"
         "        continue\n"
@@ -437,13 +433,7 @@ def watch(lease: dict, host: str, port: int) -> bool:
                     should_close = True
                     break
             if failed:
-                try:
-                    copy_progress(host, port)
-                except OSError as exc:
-                    log(f"copy failed errno {getattr(exc, 'errno', None)}; closing after step 50")
-                should_close = True
-                log(f"step 50 is non-finite for {failed}")
-                break
+                log(f"step 50 is non-finite for {failed}; lease stays up")
             if state_now == "no" and not done:
                 text = guard.ssh_text(host, port, "test -s /workspace/loopear/results/train_done.json && echo DONE || echo OPEN", 20)
                 if "DONE" in text:

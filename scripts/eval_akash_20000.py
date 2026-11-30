@@ -27,7 +27,6 @@ TABLE_PATH = STORE / "docs" / "akash-20000-table.md"
 SEED = 42
 RUNS = (
     ("run1_attn", "attention"),
-    ("run2_slot", "slot"),
     ("run3_convglu", "convglu"),
 )
 
@@ -208,7 +207,9 @@ def write_table(rows: list[dict[str, Any]], lease: dict[str, Any]) -> None:
     lines = [
         "# 20,000-step 4090 comparison",
         "",
-        "Three runs from scratch: attention control, symmetric slots, and Conv-GLU slots. "
+        "Run 2, the symmetric slot run, was dropped after repeated non-finite loss. "
+        "It has no step-20000 checkpoint. "
+        "The table is the attention control and the Conv-GLU slot run. "
         "The background slot is not in this comparison. "
         "Perception probes use the committed 2.0 s protocol. "
         "Scramble gap, within-crop rank, slot cosine, and silent-clip NCE use the 4.0 s training grid. "

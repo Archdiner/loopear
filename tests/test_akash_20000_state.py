@@ -6,9 +6,11 @@ import torch
 from loopear.d.causal import CausalLoopEarD, causal_step_loss
 from loopear.d.spec import N_FRAMES, N_MELS
 from scripts.train_akash_20000 import (
+    HUGE_GRAD_NORM,
     capture_checkpoint,
     checkpoint_is_full,
     restore_checkpoint,
+    update_allowed,
 )
 
 
@@ -84,6 +86,15 @@ def test_full_state_roundtrip_and_encoder_only_refusal() -> None:
         raise AssertionError("encoder-only checkpoint was accepted")
 
 
+def test_huge_gradient_is_skipped() -> None:
+    assert update_allowed(2.5)
+    assert update_allowed(HUGE_GRAD_NORM)
+    assert not update_allowed(HUGE_GRAD_NORM * 10)
+    assert not update_allowed(float("inf"))
+    assert not update_allowed(float("nan"))
+
+
 if __name__ == "__main__":
     test_full_state_roundtrip_and_encoder_only_refusal()
+    test_huge_gradient_is_skipped()
     print("ok")
