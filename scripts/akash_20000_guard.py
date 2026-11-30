@@ -32,7 +32,8 @@ HOURS = 48
 
 
 def log(message: str) -> None:
-    guard.EXTRA_LOGS.append(STORE)
+    if STORE not in guard.EXTRA_LOGS:
+        guard.EXTRA_LOGS.append(STORE)
     guard.log(message)
 
 
@@ -49,7 +50,8 @@ def active_dseqs() -> list[str]:
         if not isinstance(row, dict):
             continue
         dep = row.get("deployment") if isinstance(row.get("deployment"), dict) else row
-        dseq = str(dep.get("dseq") or "")
+        ident = dep.get("id") if isinstance(dep.get("id"), dict) else {}
+        dseq = str(dep.get("dseq") or ident.get("dseq") or "")
         if dseq:
             found.append(dseq)
     return found
@@ -371,49 +373,34 @@ def prepare(host: str, port: int) -> None:
     sync_code(host, port)
 
 
-def run() -> bool:
-    STORE.mkdir(parents=True, exist_ok=True)
-    CHECKPOINTS.mkdir(parents=True, exist_ok=True)
-    SMOKE.mkdir(parents=True, exist_ok=True)
-    (STORE / "results").mkdir(parents=True, exist_ok=True)
-    existing = active_dseqs()
-    if existing:
-        log(f"a deployment is already active: {','.join(existing)}")
-        return False
-    pubkey = guard.ensure_key()
-    lease = guard.acquire(pubkey, HOURS)
-    host, port = guard.wait_ssh_endpoint(lease["dseq"], lease["provider"], lease["gseq"], lease["oseq"])
-    log(f"lease {lease['dseq']} cpu_milli {lease['cpu_milli']} hourly {lease['hourly_usd']}")
-    prepare(host, port)
-    launch(host, port, lease["dseq"], True)
-    smoke_ok = False
-    deadline = time.time() + 900
-    while time.time() < deadline:
-        try:
-            smoke_ok = smoke_ready(host, port)
-        except OSError as exc:
-            log(f"smoke copy failed errno {getattr(exc, 'errno', None)}")
-            smoke_ok = False
-        if smoke_ok or alive(host, port) == "no":
-            break
-        time.sleep(10)
-    if not smoke_ok:
-        try:
-            smoke_ok = smoke_ready(host, port)
-        except OSError as exc:
-            log(f"smoke copy failed errno {getattr(exc, 'errno', None)}")
-    status, state = deployment_state(lease["dseq"])
-    log(f"smoke lease readback {status} {state} ok {smoke_ok}")
-    if not smoke_ok or state != "active":
-        guard.close_deployment(lease["dseq"])
-        status, state = deployment_state(lease["dseq"])
-        log(f"smoke failure close readback {status} {state}")
-        return False
-    for _ in range(30):
-        if alive(host, port) == "no":
-            break
-        time.sleep(2)
-    launch(host, port, lease["dseq"], False)
+def known_lease(dseq: str) -> dict:
+    status, view = guard.request("GET", f"/v1/deployments/{dseq}")
+    if status != 200 or not isinstance(view, dict):
+        raise RuntimeError(f"deployment read failed {status}")
+    data = view.get("data") or {}
+    rows = data.get("leases") or []
+    if not rows or not isinstance(rows[0], dict):
+        raise RuntimeError("deployment has no lease")
+    row = rows[0]
+    ident = row.get("id") or {}
+    amount = str((row.get("price") or {}).get("amount") or "0")
+    units = 4
+    try:
+        units = int(data["consoleSettings"]["definition"]["profiles"]["compute"]["trainer"]["resources"]["cpu"]["units"])
+    except (KeyError, TypeError, ValueError):
+        units = 4
+    return {
+        "cpu_milli": units * 1000,
+        "dseq": str(ident.get("dseq") or dseq),
+        "gseq": int(ident.get("gseq") or 0),
+        "hourly_usd": guard.hourly_of(amount),
+        "oseq": int(ident.get("oseq") or 0),
+        "provider": str(ident.get("provider") or ""),
+        "state": str(row.get("state") or ""),
+    }
+
+
+def watch(lease: dict, host: str, port: int) -> bool:
     guard.TRAINING = True
     last_copy = ""
     last_beat: dict = {}
@@ -502,8 +489,71 @@ def run() -> bool:
     return False
 
 
+def run(attach_dseq: str = "") -> bool:
+    STORE.mkdir(parents=True, exist_ok=True)
+    CHECKPOINTS.mkdir(parents=True, exist_ok=True)
+    SMOKE.mkdir(parents=True, exist_ok=True)
+    (STORE / "results").mkdir(parents=True, exist_ok=True)
+    if attach_dseq:
+        existing = active_dseqs()
+        if attach_dseq not in existing or any(item != attach_dseq for item in existing):
+            log(f"refusing to attach; active deployments: {','.join(existing)}")
+            return False
+        lease = known_lease(attach_dseq)
+        if lease["state"] != "active":
+            log(f"attach lease state {lease['state']}")
+            return False
+        host, port = guard.wait_ssh_endpoint(lease["dseq"], lease["provider"], lease["gseq"], lease["oseq"])
+        log(f"attached {lease['dseq']} cpu_milli {lease['cpu_milli']} hourly {lease['hourly_usd']}")
+        return watch(lease, host, port)
+    existing = active_dseqs()
+    if existing:
+        log(f"a deployment is already active: {','.join(existing)}")
+        return False
+    pubkey = guard.ensure_key()
+    lease = guard.acquire(pubkey, HOURS)
+    host, port = guard.wait_ssh_endpoint(lease["dseq"], lease["provider"], lease["gseq"], lease["oseq"])
+    log(f"lease {lease['dseq']} cpu_milli {lease['cpu_milli']} hourly {lease['hourly_usd']}")
+    prepare(host, port)
+    launch(host, port, lease["dseq"], True)
+    smoke_ok = False
+    deadline = time.time() + 900
+    while time.time() < deadline:
+        try:
+            smoke_ok = smoke_ready(host, port)
+        except OSError as exc:
+            log(f"smoke copy failed errno {getattr(exc, 'errno', None)}")
+            smoke_ok = False
+        if smoke_ok or alive(host, port) == "no":
+            break
+        time.sleep(10)
+    if not smoke_ok:
+        try:
+            smoke_ok = smoke_ready(host, port)
+        except OSError as exc:
+            log(f"smoke copy failed errno {getattr(exc, 'errno', None)}")
+    status, state = deployment_state(lease["dseq"])
+    log(f"smoke lease readback {status} {state} ok {smoke_ok}")
+    if not smoke_ok or state != "active":
+        guard.close_deployment(lease["dseq"])
+        status, state = deployment_state(lease["dseq"])
+        log(f"smoke failure close readback {status} {state}")
+        return False
+    for _ in range(30):
+        if alive(host, port) == "no":
+            break
+        time.sleep(2)
+    launch(host, port, lease["dseq"], False)
+    return watch(lease, host, port)
+
+
 def main() -> None:
-    if not run():
+    attach = ""
+    if len(sys.argv) == 3 and sys.argv[1] == "--attach":
+        attach = sys.argv[2]
+    elif len(sys.argv) != 1:
+        raise SystemExit("usage: akash_20000_guard.py [--attach DSEQ]")
+    if not run(attach):
         raise SystemExit(1)
 
 
