@@ -387,6 +387,8 @@ def train_run(name: str, rows, mel_bank, mean, std, build, loss_fn, use_mix: boo
             else:
                 opt.zero_grad(set_to_none=True)
                 scaler.update()
+                out = {key: value.detach() if torch.is_tensor(value) else value for key, value in out.items()}
+                torch.cuda.empty_cache()
             finished = step + 1
             completed = finished
             row = _BOX.record_of(out, step, lr, momentum, grad_norm)
