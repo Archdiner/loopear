@@ -33,7 +33,6 @@ from loopear.d.loop import set_lr
 
 STEPS = 20000
 BATCH = 256
-MEMORY_FRACTION = 0.45
 RUNS = (
     ("run4_hybrid_slots", HybridSlotEncoder),
     ("run5_attn_slots", SlotEncoder),
@@ -100,20 +99,11 @@ def _use_eager(model: SlotLoopEar, name: str, detail: str) -> None:
     _say_compile(name, "eager", detail)
 
 
-def _maybe_compile(model: SlotLoopEar, name: str) -> str:
-    saved = _read_compile(name)
-    if saved == "eager" or os.environ.get("LOOPEAR_COMPILE") == "0":
-        detail = "an earlier step rejected reduce-overhead" if saved == "eager" else "compile disabled"
-        _say_compile(name, "eager", detail)
-        return "eager"
-    try:
-        model.encoder = torch.compile(model.encoder, mode="reduce-overhead")
-    except Exception as exc:
-        detail = f"{type(exc).__name__}: {exc}"
-        _use_eager(model, name, detail)
-        return "eager"
-    _say_compile(name, "reduce-overhead")
-    return "reduce-overhead"
+def _force_eager(name: str) -> str:
+    detail = "compile already ran out of memory; not retrying"
+    _remember_compile(name, "eager", detail)
+    _say_compile(name, "eager", detail)
+    return "eager"
 
 
 def _heartbeat(name: str, finished: int, finite: bool, loss: float | None) -> None:
@@ -204,20 +194,8 @@ def _batch(model, opt, scaler, mix_gen, mel_bank, mean, std, waves, frame_valid,
     model.train()
     momentum = ema_at(step, STEPS)
     set_lr(opt, lr_at(step, STEPS))
-    out = None
-    try:
-        out = _forward(model, mel, frame_valid, step, mix_mel, mix_valid, mix_rows, mix_partners)
-        applied, grad_norm = _apply_step(model, opt, scaler, out["loss"], momentum)
-    except Exception as exc:
-        if compile_mode != "reduce-overhead":
-            raise
-        detail = f"{type(exc).__name__}: {exc}"
-        out = None
-        _use_eager(model, name, detail)
-        print(json.dumps({"compile_restart": name, "mode": "eager"}, sort_keys=True), flush=True)
-        raise SystemExit(3)
-    if out is None:
-        raise RuntimeError(f"{name} produced no loss")
+    out = _forward(model, mel, frame_valid, step, mix_mel, mix_valid, mix_rows, mix_partners)
+    applied, grad_norm = _apply_step(model, opt, scaler, out["loss"], momentum)
     finite = bool(applied)
     finished = step + 1
     loss_value = None
@@ -238,7 +216,6 @@ def _batch(model, opt, scaler, mix_gen, mel_bank, mean, std, waves, frame_valid,
 
 
 def _child(name: str, factory, smoke: bool) -> None:
-    torch.cuda.set_per_process_memory_fraction(MEMORY_FRACTION, 0)
     _prepare_runtime()
     if not torch.cuda.is_available():
         raise SystemExit("the showdown needs the 4090")
@@ -260,7 +237,7 @@ def _child(name: str, factory, smoke: bool) -> None:
         blob = torch.load(ROOT / "checkpoints" / f"{name}_step{resume}.pt", map_location="cpu", weights_only=False)
         restore_checkpoint(model, opt, scaler, mix_gen, loader.dataset, blob, name, resume)
         model.to(device)
-    compile_mode = _maybe_compile(model, name)
+    compile_mode = _force_eager(name)
     log_path = ROOT / "results" / f"{name}.jsonl"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     if resume:
@@ -324,6 +301,7 @@ def _child(name: str, factory, smoke: bool) -> None:
 
 def _spawn(name: str, smoke: bool) -> subprocess.Popen:
     env = os.environ.copy()
+    env["LOOPEAR_COMPILE"] = "0"
     env["LOOPEAR_SHOWDOWN_CHILD"] = name
     env["LOOPEAR_SHOWDOWN_SMOKE"] = "1" if smoke else "0"
     env["PYTHONPATH"] = str(ROOT)
@@ -355,10 +333,11 @@ def _parent() -> None:
             "background_slot": False,
             "batch": BATCH,
             "encoder_params": counts,
+            "compile": "eager",
             "load_threads": 4,
             "lr": float(spec_mod.LR),
-            "memory_fraction": MEMORY_FRACTION,
-            "parallel": True,
+            "memory_fraction": None,
+            "parallel": False,
             "rows": len(rows),
             "runs": [name for name, _factory in RUNS],
             "seed": SEED,
@@ -368,46 +347,40 @@ def _parent() -> None:
             "workers": 0,
         },
     )
-    print(json.dumps({"plan": "showdown", "encoder_params": counts, "sharing": "none"}, sort_keys=True), flush=True)
-    smoke_path = ROOT / "results" / "smoke_showdown.json"
-    smoke_done = False
-    if smoke_path.exists():
-        try:
-            smoke_done = json.loads(smoke_path.read_text(encoding="utf-8")).get("ok") is True
-        except json.JSONDecodeError:
-            smoke_done = False
-    if not smoke_done:
-        procs = [_spawn(name, True) for name, _factory in RUNS]
-        codes = [proc.wait() for proc in procs]
-        if any(code == 3 for code in codes):
-            print(json.dumps({"compile": "restart eager"}, sort_keys=True), flush=True)
-            procs = [_spawn(name, True) for name, _factory in RUNS]
-            codes = [proc.wait() for proc in procs]
-        rows_out = {}
-        ok = all(code == 0 for code in codes)
-        for name, _factory in RUNS:
-            path = ROOT / "results" / f"{name}_smoke.json"
-            if not path.exists():
-                ok = False
-                rows_out[name] = {"finite": False}
-                continue
-            rows_out[name] = json.loads(path.read_text(encoding="utf-8"))
-            if rows_out[name].get("finite") is not True:
-                ok = False
-        _write_json(smoke_path, {"ok": ok, "runs": rows_out, "utc": datetime.now(timezone.utc).isoformat()})
-        if not ok:
-            print(json.dumps({"smoke": "failed"}, sort_keys=True), flush=True)
-            raise SystemExit(2)
-        print(json.dumps({"smoke": "ok"}, sort_keys=True), flush=True)
-    procs = []
+    print(json.dumps({"compile": "eager", "parallel": False, "plan": "showdown", "encoder_params": counts}, sort_keys=True), flush=True)
+    smoke_rows: dict[str, Any] = {}
     for name, _factory in RUNS:
         if latest_full_step(name) >= STEPS or (ROOT / "results" / f"{name}_done.json").exists():
             print(json.dumps({"skip": name, "reason": "finished"}), flush=True)
             continue
-        procs.append(_spawn(name, False))
-    codes = [proc.wait() for proc in procs]
-    if any(code != 0 for code in codes):
-        raise SystemExit(1)
+        smoke_file = ROOT / "results" / f"{name}_smoke.json"
+        smoke_ok = False
+        if smoke_file.exists():
+            try:
+                smoke_ok = json.loads(smoke_file.read_text(encoding="utf-8")).get("finite") is True
+            except json.JSONDecodeError:
+                smoke_ok = False
+        if latest_full_step(name) == 0 and not smoke_ok:
+            code = _spawn(name, True).wait()
+            row = {}
+            if smoke_file.exists():
+                try:
+                    row = json.loads(smoke_file.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    row = {}
+            smoke_rows[name] = row
+            passed = code == 0 and row.get("finite") is True
+            _write_json(
+                ROOT / "results" / "smoke_showdown.json",
+                {"ok": passed, "runs": smoke_rows, "utc": datetime.now(timezone.utc).isoformat()},
+            )
+            if not passed:
+                print(json.dumps({"smoke": "failed", "name": name}, sort_keys=True), flush=True)
+                raise SystemExit(2)
+            print(json.dumps({"smoke": "ok", "name": name}, sort_keys=True), flush=True)
+        code = _spawn(name, False).wait()
+        if code != 0:
+            raise SystemExit(1)
     _write_json(
         ROOT / "results" / "train_done.json",
         {"box_eval": False, "finished_at": datetime.now(timezone.utc).isoformat(), "steps": STEPS},

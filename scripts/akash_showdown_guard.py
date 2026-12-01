@@ -133,7 +133,7 @@ def launch(host: str, port: int, dseq: str) -> None:
         "CXX": "g++",
         "HF_HUB_CACHE": "/workspace/loopear/hf-cache",
         "LOOPEAR_BATCH": "256",
-        "LOOPEAR_COMPILE": "1",
+        "LOOPEAR_COMPILE": "0",
         "LOOPEAR_DSEQ": str(dseq),
         "LOOPEAR_LOAD_THREADS": "4",
         "LOOPEAR_LR": "0.0006",
@@ -150,6 +150,7 @@ def launch(host: str, port: int, dseq: str) -> None:
         "env = os.environ.copy()\n"
         f"env.update(json.loads({json.dumps(json.dumps(payload))}))\n"
         "log = open('/workspace/loopear/run.log', 'ab', buffering=0)\n"
+        "Path('/workspace/loopear/results/smoke_showdown.json').unlink(missing_ok=True)\n"
         "proc = subprocess.Popen(['/opt/conda/bin/python', '-u', 'scripts/train_akash_showdown.py'], cwd='/workspace/loopear', env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)\n"
         "Path('/workspace/loopear/train.pid').write_text(str(proc.pid))\n"
         "print(proc.pid)\n"
