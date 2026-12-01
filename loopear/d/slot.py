@@ -201,17 +201,20 @@ class CausalSlotLayer(nn.Module):
             raise ValueError("slots and frame must be [B, K, D] and [B, F, D]")
         if valid.shape != frame.shape[:2] or valid.dtype != torch.bool:
             raise ValueError("frequency validity must be boolean [B, F]")
-        query = self.query(slots)
-        key = self.key(frame)
-        value = self.value(frame)
-        logits = torch.einsum("bkd,bfd->bfk", query, key) * self.scale
-        logits = logits.masked_fill(~valid.unsqueeze(-1), -1e9)
-        competition = torch.softmax(logits, dim=-1)
-        competition = competition * valid.to(competition.dtype).unsqueeze(-1)
-        denom = competition.sum(dim=1, keepdim=True).clamp_min(self.eps)
-        weights = competition / denom
-        updates = torch.einsum("bfk,bfd->bkd", weights, value)
-        return updates, competition, weights
+        dtype = slots.dtype
+        device_type = slots.device.type if slots.device.type in ("cpu", "cuda") else "cpu"
+        with torch.autocast(device_type=device_type, enabled=False):
+            query = F.linear(slots.float(), self.query.weight.float(), self.query.bias.float())
+            key = F.linear(frame.float(), self.key.weight.float(), self.key.bias.float())
+            value = F.linear(frame.float(), self.value.weight.float(), self.value.bias.float())
+            logits = torch.einsum("bkd,bfd->bfk", query, key) * self.scale
+            logits = logits.masked_fill(~valid.unsqueeze(-1), -1.0e9)
+            competition = torch.softmax(logits, dim=-1)
+            competition = competition * valid.to(dtype=torch.float32).unsqueeze(-1)
+            denom = competition.sum(dim=1, keepdim=True).clamp_min(1e-6)
+            weights = competition / denom
+            updates = torch.einsum("bfk,bfd->bkd", weights, value)
+        return updates.to(dtype=dtype), competition.to(dtype=dtype), weights.to(dtype=dtype)
 
     def iterate(self, slots: torch.Tensor, frame: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         updates, _competition, _weights = self.attention(slots, frame, valid)
