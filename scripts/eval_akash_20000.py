@@ -90,19 +90,31 @@ def measure_silent(model: torch.nn.Module, kind: str, mel_bank, mean: torch.Tens
     return number
 
 
-def evaluate_one(name: str, kind: str, mel_bank, mean, std, proto, causal) -> dict[str, Any]:
-    path = CKPT_DIR / f"{name}_step20000.pt"
+def evaluate_one(
+    name: str,
+    kind: str,
+    mel_bank,
+    mean,
+    std,
+    proto,
+    causal,
+    checkpoint: Path | None = None,
+    report_dir: Path | None = None,
+) -> dict[str, Any]:
+    path = checkpoint or (CKPT_DIR / f"{name}_step20000.pt")
+    report_root = report_dir or REPORT_DIR
     if not path.exists():
         raise FileNotFoundError(path)
-    cached = REPORT_DIR / f"{name}.json"
+    cached = report_root / f"{name}.json"
     if cached.exists():
         row = json.loads(cached.read_text(encoding="utf-8"))
         if row.get("silent_clip_loss") is not None and row.get("geometry_done"):
             return row
     else:
         row = None
+    report_root.mkdir(parents=True, exist_ok=True)
     encoder = load_encoder(path, kind)
-    report = REPORT_DIR / f"{name}-protocol.json"
+    report = report_root / f"{name}-protocol.json"
     local_report = Path("/tmp/loopear-rerun/reports-20000") / f"{name}-protocol.json"
     if report.exists():
         payload = json.loads(report.read_text(encoding="utf-8"))
@@ -139,6 +151,7 @@ def evaluate_one(name: str, kind: str, mel_bank, mean, std, proto, causal) -> di
         "step20000_loss": _loss_at(name, 20000),
         "step50_loss": _loss_at(name, 50),
         "tag_ap": payload.get("tag_ap"),
+        "checkpoint_path": str(path),
     }
     del encoder
     cached.write_text(json.dumps(row, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -149,7 +162,7 @@ def evaluate_one(name: str, kind: str, mel_bank, mean, std, proto, causal) -> di
 def add_local_probes(row: dict[str, Any], train_rows, mel_bank, mean, std) -> dict[str, Any]:
     if row.get("silent_clip_loss") is not None and row.get("geometry_done"):
         return row
-    path = CKPT_DIR / f"{row['name']}_step20000.pt"
+    path = Path(row["checkpoint_path"]) if row.get("checkpoint_path") else CKPT_DIR / f"{row['name']}_step20000.pt"
     if row.get("scramble_gap") is None:
         encoder = load_encoder(path, row["kind"])
         row.update(geometry(encoder, row["kind"], train_rows, mel_bank, mean, std))
@@ -158,7 +171,12 @@ def add_local_probes(row: dict[str, Any], train_rows, mel_bank, mean, std) -> di
     model = load_full(path, row["kind"])
     row["silent_clip_loss"] = measure_silent(model, row["kind"], mel_bank, mean, std)
     del model
-    (REPORT_DIR / f"{row['name']}.json").write_text(json.dumps(row, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if row.get("checkpoint_path"):
+        report_path = Path(row["checkpoint_path"]).resolve().parent.parent / "reports" / f"{row['name']}.json"
+    else:
+        report_path = REPORT_DIR / f"{row['name']}.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(row, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps({"silent_nce": row["silent_clip_loss"], "name": row["name"]}), flush=True)
     return row
 
@@ -203,14 +221,18 @@ def write_table(rows: list[dict[str, Any]], lease: dict[str, Any]) -> None:
         "readout_mean",
         "readout_max",
         "readout_concat",
+        "stream10s_ms",
     )
     lines = [
         "# 20,000-step 4090 comparison",
         "",
         "Run 2, the symmetric slot run, was dropped after repeated non-finite loss. "
         "It has no step-20000 checkpoint. "
-        "The table is the attention control and the Conv-GLU slot run. "
+        "Run 1 is the attention control and run 3 is the Conv-GLU slot run, both left as already scored. "
+        "Run 4 is a causal Conv-GLU stem with two non-adjacent causal attention layers, K=4 symmetric slots, and a learned gate around the slot layer. "
+        "Run 5 is a causal attention stem plus K=4 symmetric slots, with no background-slot bias. "
         "The background slot is not in this comparison. "
+        "The 10 s latency column is one CPU forward of a 10-second mel after one warmup, on four threads. "
         "Perception probes use the committed 2.0 s protocol. "
         "Scramble gap, within-crop rank, slot cosine, and silent-clip NCE use the 4.0 s training grid. "
         "Silent-clip NCE is the predictive loss of a zero waveform under the saved EMA teacher and predictive heads. "
@@ -225,7 +247,8 @@ def write_table(rows: list[dict[str, Any]], lease: dict[str, Any]) -> None:
     lines.extend(
         [
             "",
-            f"Lease `{lease.get('dseq')}` read back `{lease.get('readback_state')}` at ${lease.get('hourly_usd')}/hr.",
+            "Run 1 and run 3 used lease `1796035694765`, which read back `closed` at $0.3533/hr.",
+            f"The showdown lease `{lease.get('dseq')}` read back `{lease.get('readback_state')}` at ${lease.get('hourly_usd')}/hr.",
             "",
         ]
     )

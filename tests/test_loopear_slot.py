@@ -52,6 +52,20 @@ def test_slot_attention_competes_over_slots_then_normalizes_frequency():
     assert torch.allclose(weights.sum(dim=1), expected, atol=1e-5)
 
 
+def test_slot_attention_softmax_stays_fp32_for_bf16_inputs():
+    layer = CausalSlotLayer().eval()
+    slots = torch.randn(2, 4, D_MODEL)
+    frame = torch.randn(2, GRID_F, D_MODEL)
+    valid = torch.ones(2, GRID_F, dtype=torch.bool)
+    valid[:, 0] = False
+    reference, _, _ = layer.attention(slots, frame, valid)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        updates, _competition, _weights = layer.attention(slots.bfloat16(), frame.bfloat16(), valid)
+    assert updates.dtype == torch.bfloat16
+    assert torch.isfinite(updates).all()
+    assert torch.allclose(updates.float(), reference, atol=2e-2, rtol=2e-2)
+
+
 def test_invalid_frame_carries_state_and_gru_runs_twice():
     layer = CausalSlotLayer()
     layer.eval()

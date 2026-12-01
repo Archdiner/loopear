@@ -63,13 +63,19 @@ def _causal_eval():
 
 
 def _builders():
+    from loopear.d.hybrid import HybridSlotEncoder
+    from loopear.d.slot import SlotLoopEar
     from scripts.overnight_4090 import attention_builder, background_builder, convglu_builder, slot_builder
+
+    def hybrid_builder() -> SlotLoopEar:
+        return SlotLoopEar(encoder_builder=HybridSlotEncoder)
 
     return {
         "attention": attention_builder,
         "slot": slot_builder,
         "background": background_builder,
         "convglu": convglu_builder,
+        "hybrid": hybrid_builder,
     }
 
 
