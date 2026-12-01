@@ -416,10 +416,24 @@ def watch(lease: dict, host: str, port: int) -> bool:
     return False
 
 
-def run() -> bool:
+def run(attach_dseq: str = "") -> bool:
     STORE.mkdir(parents=True, exist_ok=True)
     CHECKPOINTS.mkdir(parents=True, exist_ok=True)
     (STORE / "results").mkdir(parents=True, exist_ok=True)
+    if attach_dseq:
+        existing = active_dseqs()
+        if attach_dseq not in existing:
+            log(f"refusing to attach; active deployments: {','.join(existing)}")
+            return False
+        lease = known_lease(attach_dseq)
+        if lease["state"] != "active":
+            log(f"attach lease state {lease['state']}")
+            return False
+        host, port = guard.wait_ssh_endpoint(lease["dseq"], lease["provider"], lease["gseq"], lease["oseq"])
+        log(f"attached {lease['dseq']} cpu_milli {lease['cpu_milli']} hourly {lease['hourly_usd']}")
+        sync_code(host, port)
+        launch(host, port, lease["dseq"])
+        return watch(lease, host, port)
     existing = active_dseqs()
     if existing:
         log(f"a deployment is already active: {','.join(existing)}")
@@ -438,9 +452,12 @@ def run() -> bool:
 
 
 def main() -> None:
-    if len(sys.argv) != 1:
-        raise SystemExit("usage: akash_showdown_guard.py")
-    if not run():
+    attach = ""
+    if len(sys.argv) == 3 and sys.argv[1] == "--attach":
+        attach = sys.argv[2]
+    elif len(sys.argv) != 1:
+        raise SystemExit("usage: akash_showdown_guard.py [--attach DSEQ]")
+    if not run(attach):
         raise SystemExit(1)
 
 

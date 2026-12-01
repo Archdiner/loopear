@@ -214,12 +214,8 @@ def _batch(model, opt, scaler, mix_gen, mel_bank, mean, std, waves, frame_valid,
         detail = f"{type(exc).__name__}: {exc}"
         out = None
         _use_eager(model, name, detail)
-        opt.zero_grad(set_to_none=True)
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        out = _forward(model, mel, frame_valid, step, mix_mel, mix_valid, mix_rows, mix_partners)
-        applied, grad_norm = _apply_step(model, opt, scaler, out["loss"], momentum)
-        compile_mode = "eager"
+        print(json.dumps({"compile_restart": name, "mode": "eager"}, sort_keys=True), flush=True)
+        raise SystemExit(3)
     if out is None:
         raise RuntimeError(f"{name} produced no loss")
     finite = bool(applied)
@@ -383,6 +379,10 @@ def _parent() -> None:
     if not smoke_done:
         procs = [_spawn(name, True) for name, _factory in RUNS]
         codes = [proc.wait() for proc in procs]
+        if any(code == 3 for code in codes):
+            print(json.dumps({"compile": "restart eager"}, sort_keys=True), flush=True)
+            procs = [_spawn(name, True) for name, _factory in RUNS]
+            codes = [proc.wait() for proc in procs]
         rows_out = {}
         ok = all(code == 0 for code in codes)
         for name, _factory in RUNS:
